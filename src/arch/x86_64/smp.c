@@ -25,6 +25,7 @@
 #include "../../kernel/process.h"
 #include "../../kernel/syscall.h"
 #include "../../kernel/kprof.h"
+#include "../../kernel/futex.h"
 #include "../../kernel/mmio/mmio.h"
 #include "../../mm/vmm.h"
 #include "../../mm/vm.h"
@@ -436,6 +437,21 @@ static uint64_t ap_go_idle(struct smp_cpu *c, uint32_t index) {
 static uint64_t ap_handoff(struct smp_cpu *c, uint32_t index, thread_t *t,
                            struct interrupt_frame *f);
 
+struct ap_park_ctx {
+  struct smp_cpu *c;
+  thread_t *t;
+  struct interrupt_frame *f;
+};
+
+/* Appelé par futex_park_ap juste avant la mise en file : après, un autre CPU
+ * peut reprendre ou terminer le thread. */
+static void ap_park_publish(void *arg) {
+  struct ap_park_ctx *p = (struct ap_park_ctx *)arg;
+  ap_save_user(p->t, p->f);
+  p->c->current = NULL;
+  ap_release_mm(p->c);
+}
+
 static uint64_t ap_resume(struct smp_cpu *c, uint32_t index, thread_t *n) {
   struct interrupt_frame *f = (struct interrupt_frame *)n->rsp;
   if (n->should_terminate || !n->owner || (f->cs & 3) != 3) {
@@ -615,6 +631,16 @@ uint64_t smp_ap_trap(struct interrupt_frame *f, uint64_t index) {
   if ((f->cs & 3) != 3) ap_fatal(c, f);
 
   if (!t->should_terminate) {
+    if (vec == 0x80 && (uint32_t)f->rax == SYS_FUTEX_WAIT && t->owner) {
+      struct ap_park_ctx park = {c, t, f};
+      int r = futex_park_ap(t, f, ap_park_publish, &park);
+      if (r != FUTEX_PARK_SLOW) {
+        c->ap_direct_syscalls++;
+        if (r == FUTEX_PARKED) return ap_next(c, (uint32_t)index);
+        ap_process_flush(c);
+        return (uint64_t)f;
+      }
+    }
     if (vec == 0x80) {
       if (syscall_try_ap_fast(f)) {
         c->ap_direct_syscalls++;

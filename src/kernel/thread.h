@@ -258,6 +258,12 @@ struct thread {
     uint32_t smp_entry_cpu;             /* CPU d'origine de l'entrée noyau */
     uint64_t kprof_handoff_tsc;         /* rdtsc du transfert vers le BSP */
     uint32_t kprof_slot;                /* entrée transférée (kprof.h) */
+    /* futex_wait garé depuis un AP (futex.c) : rsp est la trame Ring 3,
+     * le résultat est déjà dans rax. Protégé par g_futex_lock. */
+    void *futex_park_slot;
+    uint64_t futex_park_deadline;       /* tick d'expiration, 0 = aucun */
+    thread_t *futex_park_next;          /* liste des attentes datées */
+    thread_t *futex_park_prev;
 };
 
 /* ========================================
@@ -396,6 +402,10 @@ bool thread_kill(thread_t *thread, int status);
  * Retourne le thread courant.
  */
 thread_t *thread_current(void);
+
+/* Rend éligible (AP ou BSP) un thread bloqué dont rsp est une trame Ring 3
+ * prête : sa reprise ne nécessite aucun code noyau. */
+void scheduler_wake_user_frame(thread_t *thread);
 
 /* Vrai pour le thread idle du BSP. */
 bool thread_is_idle(thread_t *thread);

@@ -1,5 +1,6 @@
 /* src/kernel/thread.c - Thread Management Implementation */
 #include "thread.h"
+#include "futex.h"
 #include "display.h"
 #include "../arch/x86_64/gdt.h"
 #include "../arch/x86_64/idt.h"
@@ -858,6 +859,9 @@ bool thread_kill(thread_t *thread, int status) {
 
   thread->should_terminate = 1;
   thread->exit_status = status;
+  /* Attente futex garée : la reprise passe par ap_resume, qui renvoie au BSP
+   * le thread à terminer. */
+  futex_park_cancel(thread);
   timeout_remove(thread);
   if (thread->waiting_queue) wait_queue_remove(thread->waiting_queue, thread);
   if (thread->state == THREAD_STATE_SLEEPING) {
@@ -1230,6 +1234,7 @@ void scheduler_tick(void) {
 
   /* Check blocked threads with expired timeouts */
   check_thread_timeouts();
+  futex_park_expire(now);
 
   /* Décrémenter le time slice */
   if (g_current_thread != g_idle_thread) {
@@ -1567,6 +1572,20 @@ void scheduler_enqueue_user(thread_t *thread) {
   scheduler_enqueue_nolock(thread);
   spinlock_irqrestore(&g_scheduler_lock, flags);
   smp_kick_idle_ap(affinity);
+}
+
+void scheduler_wake_user_frame(thread_t *thread) {
+  uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
+  uint32_t affinity = thread->cpu_affinity;
+  bool queued = false;
+  if (thread->state != THREAD_STATE_RUNNING) {
+    scheduler_enqueue_nolock(thread);
+    thread->smp_user_ready = 1;
+    thread->wait_start_tick = timer_get_ticks();
+    queued = true;
+  }
+  spinlock_irqrestore(&g_scheduler_lock, flags);
+  if (queued) smp_kick_idle_ap(affinity);
 }
 
 void scheduler_dequeue(thread_t *thread) {

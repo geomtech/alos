@@ -1831,8 +1831,9 @@ bool syscall_try_ap_fast(struct interrupt_frame *frame) {
       return true;
     }
     if (!user_range_present(addr, sizeof(*addr), false)) return false;
-    int woke = futex_wake_private_ap(addr, count);
-    if (woke > 0) smp_kick_bsp();
+    bool need_bsp = false;
+    int woke = futex_wake_private_ap_ex(addr, count, &need_bsp);
+    if (need_bsp) smp_kick_bsp();
     frame->rax = (uint64_t)(int64_t)woke;
     return true;
   }
