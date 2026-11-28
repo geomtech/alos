@@ -26,7 +26,7 @@ diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedd
 +#elif BUILDFLAG(IS_LINUX)
 +  return kUnifiedPlatformLinuxX64;
 +#elif BUILDFLAG(IS_ALOS)
-+  return "ALOS x86_64";
++  return "X11; Linux x86_64";  // jeton de bureau reconnu : Google servait sa version mobile
 +#elif BUILDFLAG(IS_IOS)
    if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
      return "iPad; CPU iPad OS 14_0 like Mac OS X";
