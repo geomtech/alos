@@ -1,6 +1,8 @@
 /* src/kernel/timer.c - PIT Timer & RTC Driver Implementation */
 #include "timer.h"
 #include "thread.h"
+#include "kprof.h"
+#include "../arch/x86_64/idt.h"
 #include "../arch/x86_64/apic.h"
 #include "../arch/x86_64/cpu.h"
 #include "../arch/x86_64/io.h"
@@ -169,6 +171,12 @@ uint64_t timer_handler_preempt(void *frame)
     /* Ne pas appeler le scheduler tant que le multitasking n'est pas prêt */
     if (!g_timer_scheduling_enabled) {
         return 0;
+    }
+
+    if (kprof_enabled()) {
+        thread_t *cur = thread_current();
+        kprof_bsp_tick(thread_is_idle(cur) ? 0
+                       : ((((interrupt_frame_t *)frame)->cs & 3) == 3 ? 1 : 2));
     }
 
     /* Gestion du temps et réveil des threads endormis */

@@ -1,5 +1,6 @@
 /* src/kernel/syscall.c - System Calls Implementation */
 #include "syscall.h"
+#include "kprof.h"
 #include "../arch/x86_64/idt.h"
 #include "../arch/x86_64/io.h"
 #include "../fs/file.h"
@@ -1896,7 +1897,18 @@ bool syscall_try_ap_fast(struct interrupt_frame *frame) {
  * Dispatcher principal
  * ======================================== */
 
+static void syscall_dispatch_one(syscall_regs_t *regs);
+
+/* Compte chaque appel (blocage compris) pour kprof. */
 void syscall_dispatcher(syscall_regs_t *regs) {
+  uint32_t slot = regs->rax < KPROF_SYSCALLS ? (uint32_t)regs->rax
+                                             : KPROF_SYSCALLS - 1;
+  uint64_t start = kprof_rdtsc();
+  syscall_dispatch_one(regs);
+  kprof_syscall(slot, kprof_rdtsc() - start);
+}
+
+static void syscall_dispatch_one(syscall_regs_t *regs) {
   uint32_t syscall_num = regs->rax;
   int64_t result = -1;
   thread_t *caller = thread_current();

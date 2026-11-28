@@ -69,8 +69,8 @@ MMIO_OBJ = src/kernel/mmio/mmio.o src/kernel/mmio/pci_mmio.o
 MM_SRC = src/mm/pmm.c src/mm/kheap.c src/mm/vmm.c src/mm/vm.c
 MM_OBJ = src/mm/pmm.o src/mm/kheap.o src/mm/vmm.o src/mm/vm.o
 KERNEL_OBJ += src/kernel/futex.o
-KERNEL_OBJ += src/kernel/thread_lifecycle.o
-KERNEL_SRC += src/kernel/tls.c src/kernel/futex.c src/kernel/thread_lifecycle.c
+KERNEL_OBJ += src/kernel/thread_lifecycle.o src/kernel/kprof.o
+KERNEL_SRC += src/kernel/tls.c src/kernel/futex.c src/kernel/thread_lifecycle.c src/kernel/kprof.c
 
 # Drivers
 DRIVERS_SRC = src/drivers/pci.c src/drivers/ata.c src/drivers/net/pcnet.c src/drivers/net/virtio_net.c src/drivers/net/e1000e.c src/drivers/virtio/virtio_mmio.c src/drivers/virtio/virtio_transport.c src/drivers/virtio/virtio_pci_modern.c

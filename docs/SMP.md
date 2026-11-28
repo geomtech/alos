@@ -290,6 +290,18 @@ du BSP (un thread épinglé sur un AP continuait sur le BSP) ; corrigé par
 détachés : leur compteur précède la sortie noyau, et sous WHPX -Smp 2 le
 délai fixe de 20 ms avait échoué une fois (pile de 4 Mio pas encore libérée).
 
+## Profilage (`kprof`)
+
+`src/kernel/kprof.c` compte en permanence, par appel système et par
+exception : exécutions dans `syscall_dispatcher` et cycles passés (blocage
+compris), transferts AP -> BSP et cycles d'attente entre `ap_handoff` et
+`smp_bsp_dispatch`. Les ticks du BSP sont classés idle / Ring 3 / noyau,
+comme les colonnes de `/proc/stat`. Avec `cmdline: kprof` dans
+`limine.conf`, un thread noyau journalise toutes les 5 s (`[KPROF]`) le
+bilan de la période et les douze entrées les plus coûteuses
+(`sys <numéro ALOS>` ou `exc <vecteur>`). Sans l'option, le coût se limite à
+deux `rdtsc` et quelques additions atomiques par entrée.
+
 ## Limites connues
 
 - Les E/S, les fautes sur fichiers et les appels bloquants restent sur le

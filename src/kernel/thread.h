@@ -256,6 +256,8 @@ struct thread {
     volatile uint8_t smp_user_ready;    /* rsp = frame Ring 3, éligible pour un AP */
     uint64_t smp_cr2;                   /* CR2 d'un #PF reçu sur un AP */
     uint32_t smp_entry_cpu;             /* CPU d'origine de l'entrée noyau */
+    uint64_t kprof_handoff_tsc;         /* rdtsc du transfert vers le BSP */
+    uint32_t kprof_slot;                /* entrée transférée (kprof.h) */
 };
 
 /* ========================================
@@ -394,6 +396,9 @@ bool thread_kill(thread_t *thread, int status);
  * Retourne le thread courant.
  */
 thread_t *thread_current(void);
+
+/* Vrai pour le thread idle du BSP. */
+bool thread_is_idle(thread_t *thread);
 
 /**
  * Retourne le TID du thread courant.

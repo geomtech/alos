@@ -78,6 +78,8 @@ uint32_t smp_this_cpu_id(void);
  * état défini. Doit être appelé par le BSP après vmm_init/mmio_init.
  */
 void smp_init(void);
+/* Mot présent dans la ligne de commande noyau Limine. */
+bool smp_cmdline_has(const char *word);
 
 /*
  * Autorise les AP à exécuter des threads Ring 3 (après

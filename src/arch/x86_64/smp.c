@@ -24,6 +24,7 @@
 #include "../../kernel/thread.h"
 #include "../../kernel/process.h"
 #include "../../kernel/syscall.h"
+#include "../../kernel/kprof.h"
 #include "../../kernel/mmio/mmio.h"
 #include "../../mm/vmm.h"
 #include "../../mm/vm.h"
@@ -495,6 +496,8 @@ static uint64_t ap_handoff(struct smp_cpu *c, uint32_t index, thread_t *t,
   k->rflags = 0x002;
   k->rsp = (uint64_t)f;
   k->ss = GDT_KERNEL_DATA;
+  t->kprof_slot = kprof_slot_of(f);
+  t->kprof_handoff_tsc = kprof_rdtsc();
   t->rsp = (uint64_t)k;
   t->smp_entry_cpu = index;
   c->current = NULL;
@@ -665,8 +668,12 @@ uint64_t smp_bsp_dispatch(struct interrupt_frame *f) {
   thread_t *t = thread_current();
   if (t->should_terminate) thread_exit(t->exit_status);
   uint64_t vec = f->int_no;
+  uint64_t start = kprof_rdtsc();
+  uint32_t slot = t->kprof_slot;
+  uint64_t wait = start - t->kprof_handoff_tsc;
   if (vec == 0x80) syscall_dispatcher((syscall_regs_t *)f);
   else if (vec < 32) exception_handler_cr2(f, vec == 14 ? t->smp_cr2 : 0);
+  kprof_handoff(slot, wait, kprof_rdtsc() - start);
   t->smp_entry_cpu = 0;
   if (t->should_terminate) thread_exit(t->exit_status);
   if (smp_should_offload(t)) return scheduler_preempt_force(f);
@@ -883,6 +890,8 @@ static bool cmdline_has(const char *word) {
   }
   return false;
 }
+
+bool smp_cmdline_has(const char *word) { return cmdline_has(word); }
 
 /* LAPIC du BSP : reçoit les IPI ; LINT0 en ExtINT pour garder le PIC 8259. */
 static int bsp_lapic_setup(void) {

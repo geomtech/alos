@@ -888,6 +888,8 @@ thread_t *thread_current(void) {
   return cpu->current ? cpu->current : g_current_thread;
 }
 
+bool thread_is_idle(thread_t *thread) { return thread && thread == g_idle_thread; }
+
 uint32_t thread_get_tid(void) {
   thread_t *t = thread_current();
   return t ? t->tid : 0;
