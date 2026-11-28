@@ -10,7 +10,10 @@ struct open_file_description;
 
 typedef struct shm_object shm_object_t;
 
-#define SHM_MAX_SIZE (16U * 1024U * 1024U)
+/* Comme memfd sous Linux, assez grand pour une image décodée par cc
+ * (galerieslafayette.com : 18,2 Mio) ; les pages restent allouées à la
+ * création. Garder égal à ALOS_SHM_MAX_SIZE (libc). */
+#define SHM_MAX_SIZE (256U * 1024U * 1024U)
 #define SHM_MAX_MAPPINGS 32
 
 typedef struct {
