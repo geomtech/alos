@@ -947,7 +947,23 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
   open_file_description_t *file = area->file;
   uint64_t image_read_size = 0;
   uint64_t read_base = page;
-  if (zero_fill_tail && file) {
+  /* Fichier privé (icudtl.dat, .pak, polices de Chromium) : même lecture
+   * groupée, tant qu'aucune vue MAP_SHARED n'a de pages plus récentes que le
+   * disque et seulement jusqu'à la fin du fichier (au-delà : SIGBUS). */
+  bool private_file = file && !zero_fill_tail && !area->shared &&
+                      !area->cache && (area_flags & MAP_PRIVATE) &&
+                      !page_cache_exists(file->vfs_node);
+  if (private_file) {
+    uint64_t file_size = ((vfs_node_t *)file->vfs_node)->size;
+    if (area_offset + page - area_start >= file_size) {
+      private_file = false; /* faute au-delà de l'EOF : chemin page par page */
+    } else {
+      file_backing_end = file_size;
+      uint64_t eof_end = area_start + PAGE_ALIGN_UP(file_size) - area_offset;
+      if (eof_end < area_end) area_end = eof_end;
+    }
+  }
+  if ((zero_fill_tail || private_file) && file) {
     /* Lecture autour de la faute (read-around de Linux, filemap_fault) :
      * fenêtre de 128 Kio alignée contenant la page, soit une rafale DMA ATA.
      * Le code d'un gros binaire (content_shell) est touché par sauts : lire
