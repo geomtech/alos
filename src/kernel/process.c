@@ -1144,15 +1144,27 @@ int process_execute(const char *filename) {
   return (int)proc->pid;
 }
 
-process_t *process_spawn(const char *filename, int argc, char **argv) {
+static process_t *process_spawn_ex(const char *filename, int argc,
+                                   char **argv, bool joined) {
   process_t *proc = process_prepare_image(filename, argc, argv, 0, NULL);
   if (!proc) return NULL;
 
+  /* Posé avant le premier ordonnancement : le processus peut se terminer
+   * avant que l'appelant n'atteigne process_join. */
+  proc->kernel_joined = joined;
   process_link(current_process, proc);
   KLOG_INFO_DEC("EXEC", "Process created with PID: ", proc->pid);
   KLOG_INFO_DEC("EXEC", "Main thread TID: ", proc->main_thread->tid);
   scheduler_enqueue_user(proc->main_thread);
   return proc;
+}
+
+process_t *process_spawn(const char *filename, int argc, char **argv) {
+  return process_spawn_ex(filename, argc, argv, false);
+}
+
+process_t *process_spawn_joined(const char *filename, int argc, char **argv) {
+  return process_spawn_ex(filename, argc, argv, true);
 }
 
 int process_fork(const interrupt_frame_t *frame) {
@@ -1354,7 +1366,7 @@ int process_execve(interrupt_frame_t *frame, const char *filename,
  * @return          Exit status du processus, ou -1 si erreur de lancement
  */
 int process_exec_and_wait(const char *filename, int argc, char **argv) {
-  process_t *proc = process_spawn(filename, argc, argv);
+  process_t *proc = process_spawn_joined(filename, argc, argv);
   if (!proc) {
     return -1;
   }
@@ -1492,7 +1504,7 @@ typedef struct {
 static process_t *process_find_waitable_child(process_t *parent, int pid) {
   process_t *child = parent->first_child;
   while (child != NULL) {
-    if ((pid == -1 || child->pid == (uint32_t)pid) &&
+    if ((pid == -1 || child->pid == (uint32_t)pid) && !child->kernel_joined &&
         (child->state == PROCESS_STATE_ZOMBIE ||
          child->state == PROCESS_STATE_TERMINATED)) {
       return child;
@@ -1565,7 +1577,10 @@ bool process_complete_exit(process_t *proc) {
     child = next;
   }
   process_t *parent = proc->parent;
-  bool orphan = parent == NULL || parent == idle_process;
+  /* Un processus joint (process_join) est libéré par celui qui l'attend :
+   * le libérer ici laissait le joigneur sur une wait_queue libérée. */
+  bool orphan = (parent == NULL || parent == idle_process) &&
+                !proc->kernel_joined;
   process_unlock(flags);
 
   wait_queue_wake_all(&proc->wait_queue);
@@ -1676,6 +1691,7 @@ static bool native_child_ready_or_gone(void *opaque) {
     bool found = false;
     for (process_t *child = context->parent->first_child; child;
          child = child->sibling_next) {
+      if (child->kernel_joined) continue;
       if (context->pid == -1 || child->pid == (uint32_t)context->pid) {
         found = true;
         if (child->state == PROCESS_STATE_ZOMBIE && child->thread_count == 0)
@@ -1700,6 +1716,7 @@ int process_native_wait(int pid, alos_process_exit_t *output, uint32_t timeout_m
     bool found = false;
     process_t *ready = NULL;
     for (process_t *child = parent->first_child; child; child = child->sibling_next) {
+      if (child->kernel_joined) continue;
       if (pid == -1 || child->pid == (uint32_t)pid) {
         found = true;
         if (child->state == PROCESS_STATE_ZOMBIE && child->thread_count == 0) {

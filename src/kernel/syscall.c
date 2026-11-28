@@ -2650,7 +2650,7 @@ static int sys_spawn_wait(const char *path, int argc, char **argv) {
   KLOG_INFO("SYSCALL", "sys_spawn_wait called");
   KLOG_INFO("SYSCALL", path);
 
-  process_t *child = process_spawn(path, argc, argv);
+  process_t *child = process_spawn_joined(path, argc, argv);
   if (child == NULL) {
     KLOG_ERROR("SYSCALL", "sys_spawn_wait: failed to spawn process");
     return -1;
