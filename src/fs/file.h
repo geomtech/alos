@@ -121,6 +121,10 @@ int64_t file_description_seek(open_file_description_t* description,
 int file_description_size(open_file_description_t* description, int64_t* size);
 int file_description_readdir_user(open_file_description_t* description,
                                   void* output);
+/* Verrou global des tables de descripteurs : tenu, aucune description
+ * présente dans une table ne peut être libérée (close la retire d'abord). */
+uint64_t file_table_lock(void);
+void file_table_unlock(uint64_t flags);
 open_file_description_t* file_table_get(file_descriptor_t table[MAX_FD],
                                         int fd);
 int file_table_close(file_descriptor_t table[MAX_FD], int fd);

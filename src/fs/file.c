@@ -213,6 +213,12 @@ open_file_description_t *file_table_get(file_descriptor_t table[MAX_FD],
   return table[fd].description;
 }
 
+uint64_t file_table_lock(void) { return spinlock_irqsave(&table_lock); }
+
+void file_table_unlock(uint64_t flags) {
+  spinlock_irqrestore(&table_lock, flags);
+}
+
 open_file_description_t *file_table_acquire(file_descriptor_t table[MAX_FD],
                                             int fd) {
   uint64_t flags = spinlock_irqsave(&table_lock);

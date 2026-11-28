@@ -1770,6 +1770,15 @@ bool syscall_try_ap_fast(struct interrupt_frame *frame) {
     return true;
   }
 
+  case SYS_NATIVE_POLL: {
+    int64_t res;
+    if (!native_poll_try_ap((void *)frame->rdi, frame->rsi, (int)frame->rdx,
+                            &res))
+      return false;
+    frame->rax = (uint64_t)res;
+    return true;
+  }
+
   case SYS_CLOCK_GETTIME: {
     uint64_t ms;
     if (frame->rdi == CLOCK_MONOTONIC || frame->rdi == CLOCK_BOOTTIME ||
