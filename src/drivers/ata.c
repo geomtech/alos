@@ -5,6 +5,8 @@
 #include "../include/string.h"
 #include "../kernel/klog.h"
 #include "../kernel/thread.h"
+#include "../kernel/sync.h"
+#include "../arch/x86_64/smp.h"
 #include "../mm/pmm.h"
 
 static void ata_dma_init(const uint16_t *identify_data);
@@ -17,8 +19,21 @@ static spinlock_t g_ata_lock;
 /* Protégé par g_ata_lock. Le premier flush confirme l'état du disque. */
 static bool g_ata_needs_flush = true;
 
-/* Flag pour les interruptions (non utilisé en mode polling) */
+/*
+ * Attente des transferts DMA sur l'IRQ 14, comme le pilote libata de Linux
+ * (la commande est lancée, le thread dort jusqu'à l'interruption de fin) :
+ * le BSP n'est plus figé, IRQ masquées, pendant toute une lecture disque.
+ * Il continue de servir le timer, le réseau et les transferts des AP.
+ *
+ * g_ata_mutex sérialise les commandes des threads (lecture, écriture,
+ * flush) ; g_ata_lock reste pris pendant la programmation des registres et
+ * relâché pendant le sommeil. Hors contexte de thread (démarrage), ou si
+ * l'IRQ n'arrive jamais, le pilote garde l'attente active d'origine.
+ */
 static volatile int ata_irq_received = 0;
+static mutex_t g_ata_mutex = MUTEX_INIT;
+static wait_queue_t g_ata_wq;
+static bool g_ata_irq_works = true;
 
 /**
  * Handler d'interruption ATA (IRQ 14).
@@ -29,6 +44,33 @@ void ata_irq_handler(void)
     /* Lire le status pour acquitter l'interruption */
     inb(ATA_PRIMARY_STATUS);
     ata_irq_received = 1;
+    wait_queue_wake_one(&g_ata_wq);
+}
+
+static bool ata_irq_predicate(void *context)
+{
+    (void)context;
+    return ata_irq_received != 0;
+}
+
+/* Le BSP peut-il dormir ici ? Thread ordinaire, ordonnanceur actif. */
+static bool ata_can_sleep(void)
+{
+    thread_t *t = thread_current();
+    return g_ata_irq_works && t != NULL && scheduler_is_active() &&
+           !thread_is_idle(t) && smp_this_cpu_id() == 0 && preempt_enabled();
+}
+
+static bool ata_begin(void)
+{
+    bool sleep = ata_can_sleep();
+    if (sleep) mutex_lock(&g_ata_mutex);
+    return sleep;
+}
+
+static void ata_end(bool sleep)
+{
+    if (sleep) mutex_unlock(&g_ata_mutex);
 }
 
 /**
@@ -129,6 +171,7 @@ int ata_init(void)
     KLOG_INFO("ATA", "Initializing ATA/IDE driver...");
     
     spinlock_init(&g_ata_lock);
+    wait_queue_init(&g_ata_wq);
     
     /* Sélectionner le Master drive */
     outb(ATA_PRIMARY_DRIVE_HEAD, ATA_DRIVE_MASTER);
@@ -289,7 +332,8 @@ static void ata_dma_init(const uint16_t *identify_data)
  * Execute une commande DMA. Doit etre appelee avec g_ata_lock tenu.
  * Une entree PRD par page : aucune entree ne traverse une frontiere de 64 KiB.
  */
-static int ata_dma_transfer(uint32_t lba, uint8_t count, int write)
+static int ata_dma_transfer(uint32_t lba, uint8_t count, int write,
+                            bool sleep, uint64_t *lock_flags)
 {
     uint32_t sectors = count ? count : 256;
     uint32_t bytes = sectors * ATA_SECTOR_SIZE;
@@ -319,8 +363,22 @@ static int ata_dma_transfer(uint32_t lba, uint8_t count, int write)
     outb(ATA_PRIMARY_LBA_HIGH, (uint8_t)((lba >> 16) & 0xFF));
     outb(ATA_PRIMARY_COMMAND, write ? ATA_CMD_WRITE_DMA : ATA_CMD_READ_DMA);
 
+    ata_irq_received = 0;
     __asm__ volatile ("" ::: "memory");
     outb(bm, (write ? 0x00 : 0x08) | 0x01);
+
+    if (sleep) {
+        /* g_ata_mutex garde le bus : relâcher le spinlock pour dormir. */
+        spinlock_irqrestore(&g_ata_lock, *lock_flags);
+        bool woke = wait_queue_wait_timeout(&g_ata_wq, ata_irq_predicate,
+                                            NULL, 2000);
+        *lock_flags = spinlock_irqsave(&g_ata_lock);
+        if (!woke && (inb(bm + 2) & 0x04) && !(inb(bm + 2) & 0x01)) {
+            /* Transfert fini sans IRQ livrée : revenir à l'attente active. */
+            g_ata_irq_works = false;
+            KLOG_WARN("ATA", "IRQ 14 not delivered, DMA completion polled");
+        }
+    }
 
     uint8_t bm_status = 0;
     uint32_t spins = 0;
@@ -421,9 +479,10 @@ int ata_read_sectors(uint32_t lba, uint8_t count, uint8_t* buffer)
         return -1;
     }
 
+    bool sleep = ata_begin();
     uint64_t flags = spinlock_irqsave(&g_ata_lock);
     int result;
-    if (g_ata_dma_enabled && ata_dma_transfer(lba, count, 0) == 0) {
+    if (g_ata_dma_enabled && ata_dma_transfer(lba, count, 0, sleep, &flags) == 0) {
         memcpy(buffer, g_ata_dma_buffer, (size_t)(count ? count : 256) * ATA_SECTOR_SIZE);
         result = 0;
     } else {
@@ -431,6 +490,7 @@ int ata_read_sectors(uint32_t lba, uint8_t count, uint8_t* buffer)
         result = ata_pio_read(lba, count, buffer);
     }
     spinlock_irqrestore(&g_ata_lock, flags);
+    ata_end(sleep);
     return result;
 }
 
@@ -450,13 +510,14 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const uint8_t* buffer)
         return -1;
     }
 
+    bool sleep = ata_begin();
     uint64_t flags = spinlock_irqsave(&g_ata_lock);
     /* Même une commande en erreur peut avoir écrit une partie des secteurs. */
     g_ata_needs_flush = true;
     int result = -1;
     if (g_ata_dma_enabled) {
         memcpy(g_ata_dma_buffer, buffer, (size_t)(count ? count : 256) * ATA_SECTOR_SIZE);
-        if (ata_dma_transfer(lba, count, 1) == 0) {
+        if (ata_dma_transfer(lba, count, 1, sleep, &flags) == 0) {
             result = 0;
         } else {
             ata_dma_disable_after_failure();
@@ -464,6 +525,7 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const uint8_t* buffer)
     }
     if (result != 0) result = ata_pio_write(lba, count, buffer);
     spinlock_irqrestore(&g_ata_lock, flags);
+    ata_end(sleep);
     return result;
 }
 /**
@@ -472,12 +534,22 @@ int ata_write_sectors(uint32_t lba, uint8_t count, const uint8_t* buffer)
  * 
  * @return 0 si succès, -1 si erreur
  */
+static int ata_flush_locked(void);
+
 int ata_flush(void)
 {
     if (!ata_disk_present) {
         return -1;
     }
     
+    bool sleep = ata_begin();
+    int result = ata_flush_locked();
+    ata_end(sleep);
+    return result;
+}
+
+static int ata_flush_locked(void)
+{
     uint64_t flags = spinlock_irqsave(&g_ata_lock);
     if (!g_ata_needs_flush) {
         spinlock_irqrestore(&g_ata_lock, flags);
