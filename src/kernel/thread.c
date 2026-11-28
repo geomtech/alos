@@ -892,6 +892,8 @@ thread_t *thread_current(void) {
   return cpu->current ? cpu->current : g_current_thread;
 }
 
+bool scheduler_is_active(void) { return g_scheduler_active; }
+
 bool thread_is_idle(thread_t *thread) { return thread && thread == g_idle_thread; }
 
 uint32_t thread_get_tid(void) {
@@ -1582,6 +1584,20 @@ void scheduler_enqueue_user(thread_t *thread) {
   scheduler_enqueue_nolock(thread);
   spinlock_irqrestore(&g_scheduler_lock, flags);
   smp_kick_idle_ap(affinity);
+}
+
+/* Change la priorité effective sans toucher base_priority (héritage de
+ * priorité des mutex) : un thread chaîné change de file sous le verrou. */
+void scheduler_change_priority(thread_t *thread, thread_priority_t priority) {
+  if (!thread || priority >= THREAD_PRIORITY_COUNT) return;
+  uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
+  if (thread->priority != priority) {
+    bool linked = thread->on_runqueue;
+    if (linked) scheduler_unlink_nolock(thread);
+    thread->priority = priority;
+    if (linked) scheduler_link_nolock(thread, false);
+  }
+  spinlock_irqrestore(&g_scheduler_lock, flags);
 }
 
 void scheduler_wake_user_frame(thread_t *thread) {

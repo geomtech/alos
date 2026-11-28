@@ -403,9 +403,15 @@ bool thread_kill(thread_t *thread, int status);
  */
 thread_t *thread_current(void);
 
+/* Priorité effective (héritage de priorité), file mise à jour. */
+void scheduler_change_priority(thread_t *thread, thread_priority_t priority);
+
 /* Rend éligible (AP ou BSP) un thread bloqué dont rsp est une trame Ring 3
  * prête : sa reprise ne nécessite aucun code noyau. */
 void scheduler_wake_user_frame(thread_t *thread);
+
+/* Vrai une fois l'ordonnanceur démarré. */
+bool scheduler_is_active(void);
 
 /* Vrai pour le thread idle du BSP. */
 bool thread_is_idle(thread_t *thread);
