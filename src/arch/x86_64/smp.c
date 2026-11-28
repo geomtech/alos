@@ -570,8 +570,8 @@ static volatile uint32_t pic_kick_count;
  * (kernel/watchdog_hld.c) : l'AP 1 compte ses ticks ; si le BSP n'a ni reçu
  * de tick ni changé de thread pendant LOCKUP_TICKS, il lui envoie une NMI.
  * Le BSP écrit alors son état directement sur COM1 (aucun verrou : klog peut
- * être celui qui bloque), puis reprend. Un BSP en Ring 3 ou dans idle n'est
- * pas bloqué : la NMI est ignorée.
+ * être celui qui bloque), puis reprend. Si ses ticks avancent, un BSP en
+ * Ring 3 ou dans idle n'est pas bloqué : la NMI est alors ignorée.
  */
 #define LOCKUP_TICKS 4000u
 #define LOCKUP_MAX_REPORTS 4u
@@ -579,6 +579,7 @@ static uint64_t lk_last_ticks, lk_last_switches;
 static thread_t *lk_last_thread;
 static uint32_t lk_stall, lk_reports;
 static volatile uint32_t lockup_nmi_req;
+static volatile uint32_t lockup_ticks_stalled;
 
 static void bsp_lockup_watchdog(void) {
   if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return;
@@ -601,6 +602,7 @@ static void bsp_lockup_watchdog(void) {
   }
   if (++lk_stall < LOCKUP_TICKS || lk_reports >= LOCKUP_MAX_REPORTS) return;
   lk_stall = 0;
+  lockup_ticks_stalled = timer_get_irq_count() == lk_last_ticks;
   __atomic_store_n(&lockup_nmi_req, 1, __ATOMIC_SEQ_CST);
   lapic_send_ipi(cpus[0].lapic_id, LAPIC_ICR_NMI);
 }
@@ -629,13 +631,17 @@ static void raw_kv(const char *key, uint64_t v) {
 bool smp_lockup_nmi(struct interrupt_frame *f) {
   if (!__atomic_exchange_n(&lockup_nmi_req, 0, __ATOMIC_SEQ_CST)) return false;
   thread_t *t = thread_current();
-  if ((f->cs & 3) == 3 || thread_is_idle(t)) return true;
+  /* Ticks arrêtés : toujours anormal (IRQ perdue, HLT avec IF=0...). Sinon
+   * seul un BSP coincé en Ring 0 hors idle est un blocage. */
+  if (!lockup_ticks_stalled && ((f->cs & 3) == 3 || thread_is_idle(t)))
+    return true;
   lk_reports++;
   raw_puts("\n[LOCKUP] BSP sans progres depuis ~4 s");
   raw_kv(" rip=", f->rip);
   raw_kv(" rsp=", f->rsp);
   raw_kv(" rflags=", f->rflags);
   raw_kv(" ticks=", timer_get_irq_count());
+  raw_kv(" ticks_stalled=", lockup_ticks_stalled);
   raw_puts("\n[LOCKUP] thread ");
   if (t) {
     raw_puts(t->name);
