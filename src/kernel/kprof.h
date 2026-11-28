@@ -29,6 +29,23 @@ void kprof_syscall(uint32_t slot, uint64_t cycles);
 void kprof_bsp_tick(int mode);
 /* Échantillon Ring 3 au tick timer (RIP utilisateur), tout CPU. */
 void kprof_sample_user(uint64_t rip);
+/* Classe d'une faute de page servie (#PF), comme les compteurs de
+ * /proc/vmstat (pgfault, pgmajfault...). */
+enum kprof_fault_kind {
+  KPROF_PF_AP_ANON,     /* anonyme privée, servie sur l'AP */
+  KPROF_PF_AP_SHM,      /* vue MAP_SHARED d'un objet shm, servie sur l'AP */
+  KPROF_PF_ANON,        /* anonyme privée, servie par le BSP */
+  KPROF_PF_READAROUND,  /* fichier privé ou image, lecture groupée */
+  KPROF_PF_FILE,        /* fichier privé, page par page */
+  KPROF_PF_CACHE,       /* fichier MAP_SHARED (page cache) */
+  KPROF_PF_SHM,         /* vue MAP_SHARED d'un objet shm, BSP */
+  KPROF_PF_SHM_PRIVATE, /* copie privée d'un objet shm */
+  KPROF_PF_COW,         /* écriture copy-on-write */
+  KPROF_PF_RACE,        /* déjà installée par un autre CPU */
+  KPROF_PF_BAD,         /* hors région ou droits insuffisants */
+  KPROF_PF_KINDS
+};
+void kprof_fault(enum kprof_fault_kind kind);
 void kprof_init(void);
 bool kprof_enabled(void);
 

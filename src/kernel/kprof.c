@@ -29,6 +29,7 @@ static uint64_t bsp_ticks[3], bsp_last[3];
 static struct kprof_slot d[KPROF_SLOTS]; /* seul le thread kprof l'utilise */
 static bool enabled;
 static uint64_t ap_last[SMP_MAX_CPUS][2];
+static uint64_t faults[KPROF_PF_KINDS], faults_last[KPROF_PF_KINDS];
 
 /* Histogramme des RIP Ring 3 par tranche de 256 octets (table ouverte,
  * clés posées par CAS, vidée à chaque relevé), façon `perf top`. */
@@ -99,6 +100,11 @@ void kprof_bsp_tick(int mode) {
   if (mode >= 0 && mode < 3) bsp_ticks[mode]++;
 }
 
+void kprof_fault(enum kprof_fault_kind kind) {
+  if ((unsigned)kind < KPROF_PF_KINDS)
+    __atomic_add_fetch(&faults[kind], 1, __ATOMIC_RELAXED);
+}
+
 bool kprof_enabled(void) { return enabled; }
 
 /* Formatage minimal : le noyau n'a pas de snprintf. */
@@ -160,6 +166,20 @@ static void kprof_dump(void) {
   }
   *p = 0;
   if (mask != 1) klog(LOG_INFO, "KPROF", line);
+  /* Fautes de page par classe depuis le relevé précédent. */
+  static const char *const fault_names[KPROF_PF_KINDS] = {
+      "ap_anon", "ap_shm", "anon", "readaround", "file", "cache",
+      "shm", "shm_priv", "cow", "race", "bad"};
+  p = line;
+  p = put_str(p, end, "pf");
+  for (int k = 0; k < KPROF_PF_KINDS; k++) {
+    uint64_t now = __atomic_load_n(&faults[k], __ATOMIC_RELAXED);
+    p = put_str(p, end, " "); p = put_str(p, end, fault_names[k]);
+    p = put_str(p, end, " "); p = put_u64(p, end, now - faults_last[k]);
+    faults_last[k] = now;
+  }
+  *p = 0;
+  klog(LOG_INFO, "KPROF", line);
   /* Les douze plus coûteux (attente de transfert + temps d'appel). */
   for (int rank = 0; rank < 12; rank++) {
     int best = -1;

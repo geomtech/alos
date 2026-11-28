@@ -20,6 +20,7 @@
 #include "../fs/vfs.h"
 #include "../fs/page_cache.h"
 #include "../arch/x86_64/cpu.h"
+#include "../kernel/kprof.h"
 
 typedef struct vm_area {
   uint64_t start;
@@ -858,11 +859,25 @@ bool vm_try_ap_anon_fault(process_t *process, uint64_t cr2,
   if ((error_code & 1) || (error_code & 8) || !(error_code & 4)) return false;
   if (!is_user_address(cr2)) return false;
 
-  if (!spinlock_trylock(&process->vm_lock)) return false;
+  /* vm_lock n'est tenu que brièvement (les lectures disque se font hors
+   * verrou) : patienter un peu coûte moins qu'un transfert vers le BSP. */
+  bool locked = false;
+  for (int spin = 0; spin < 4096; spin++) {
+    if (spinlock_trylock(&process->vm_lock)) { locked = true; break; }
+    __asm__ volatile("pause");
+  }
+  if (!locked) return false;
 
   vm_area_t *area = find_area(process, cr2);
-  if (!area || area->file || area->shared || area->cache ||
-      !(area->flags & MAP_ANONYMOUS) || !(area->flags & MAP_PRIVATE) ||
+  /* Vue MAP_SHARED d'un objet shm (PartitionAlloc, mémoire partagée de
+   * Chromium) : les pages existent déjà, la région retient l'objet et
+   * vm_lock empêche son démontage ; il suffit d'installer la PTE. */
+  bool shm_view = area && area->shared && !area->file && !area->cache &&
+                  (area->flags & MAP_SHARED);
+  if (!area || (!shm_view &&
+                (area->file || area->shared || area->cache ||
+                 !(area->flags & MAP_ANONYMOUS) ||
+                 !(area->flags & MAP_PRIVATE))) ||
       area->prot == PROT_NONE ||
       ((error_code & 2) && !(area->prot & PROT_WRITE)) ||
       ((error_code & 16) && !(area->prot & PROT_EXEC))) {
@@ -876,6 +891,20 @@ bool vm_try_ap_anon_fault(process_t *process, uint64_t cr2,
     /* Déjà mappée par un autre CPU : invalider le TLB local et reprendre. */
     invlpg(page);
     spinlock_unlock(&process->vm_lock);
+    return true;
+  }
+
+  if (shm_view) {
+    uint64_t phys = shm_page_physical(
+        area->shared, (area->offset + page - area->start) / PAGE_SIZE);
+    if (!phys ||
+        vmm_map_page_in_dir(dir, phys, page, page_flags(area->prot)) != 0) {
+      spinlock_unlock(&process->vm_lock);
+      return false; /* le BSP décide (SIGBUS, ENOMEM...) */
+    }
+    process_note_resident_pages(process, 1);
+    spinlock_unlock(&process->vm_lock);
+    kprof_fault(KPROF_PF_AP_SHM);
     return true;
   }
 
@@ -894,6 +923,7 @@ bool vm_try_ap_anon_fault(process_t *process, uint64_t cr2,
   }
   process_note_resident_pages(process, 1);
   spinlock_unlock(&process->vm_lock);
+  kprof_fault(KPROF_PF_AP_ANON);
   return true;
 }
 
@@ -904,6 +934,7 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
   if (error_code & 1) {
     /* Seule faute de protection traitee : ecriture sur page copy-on-write. */
     if (!(error_code & 2)) return VM_FAULT_UNHANDLED;
+    kprof_fault(KPROF_PF_COW);
     preempt_disable();
     uint64_t vm_flags = spinlock_irqsave(&process->vm_lock);
     int error = vmm_cow_break((page_directory_t *)process->pml4, address);
@@ -924,11 +955,13 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
       ((error_code & 16) && !(area->prot & PROT_EXEC))) {
     spinlock_irqrestore(&process->vm_lock, vm_flags);
     preempt_enable();
+    kprof_fault(KPROF_PF_BAD);
     return VM_FAULT_UNHANDLED;
   }
   if (vmm_get_page_entry(dir, page) != 0) {
     /* Une autre unite a pu satisfaire la meme faute entre l'entree
      * exceptionnelle et la recherche de la region. */
+    kprof_fault(KPROF_PF_RACE);
     invlpg(page);
     spinlock_irqrestore(&process->vm_lock, vm_flags);
     preempt_enable();
@@ -985,6 +1018,11 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
   spinlock_irqrestore(&process->vm_lock, vm_flags);
 
   void *allocation = NULL;
+  kprof_fault(image_read_size ? KPROF_PF_READAROUND
+              : cache ? KPROF_PF_CACHE
+              : shared ? ((area_flags & MAP_SHARED) ? KPROF_PF_SHM
+                                                    : KPROF_PF_SHM_PRIVATE)
+              : file ? KPROF_PF_FILE : KPROF_PF_ANON);
   if (image_read_size) {
     uint64_t read_size = image_read_size;
     uint8_t *buffer = kmalloc(read_size);
