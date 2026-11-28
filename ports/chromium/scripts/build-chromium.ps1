@@ -290,6 +290,9 @@ $args_gn = @(
     'use_custom_libcxx = false', 'use_custom_libcxx_for_host = false',
     '# Pas de Crashpad sous ALOS : configuration amont sans rapport de crash.',
     'use_crash_key_stubs = true',
+    '# Les DCHECK sont actifs par defaut hors build officiel : les couper',
+    '# rapproche les performances de celles d''un Chrome publie.',
+    'dcheck_always_on = false',
     "symbol_level = $SymbolLevel", "blink_symbol_level = $SymbolLevel",
     "v8_symbol_level = $SymbolLevel"
 ) -join "`n"
