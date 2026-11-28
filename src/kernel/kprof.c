@@ -27,9 +27,52 @@ static struct kprof_slot slots[KPROF_SLOTS];
 static struct kprof_slot last[KPROF_SLOTS];
 static uint64_t bsp_ticks[3], bsp_last[3];
 static struct kprof_slot d[KPROF_SLOTS]; /* seul le thread kprof l'utilise */
-static uint64_t ap_last[SMP_MAX_CPUS][2];
-static uint64_t tsc0, ms0;
 static bool enabled;
+static uint64_t ap_last[SMP_MAX_CPUS][2];
+
+/* Histogramme des RIP Ring 3 par tranche de 256 octets (table ouverte,
+ * clés posées par CAS, vidée à chaque relevé), façon `perf top`. */
+#define KPROF_RIP_SLOTS 4096
+struct kprof_rip { uint64_t key; uint64_t count; };
+static struct kprof_rip rips[KPROF_RIP_SLOTS];
+static uint64_t rip_dropped;
+
+void kprof_sample_user(uint64_t rip) {
+  if (!enabled) return;
+  uint64_t key = (rip >> 8) + 1;
+  uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 52);
+  for (uint32_t probe = 0; probe < 32; probe++) {
+    struct kprof_rip *r = &rips[(h + probe) & (KPROF_RIP_SLOTS - 1)];
+    uint64_t cur = __atomic_load_n(&r->key, __ATOMIC_RELAXED);
+    if (cur == 0) {
+      uint64_t expected = 0;
+      if (!__atomic_compare_exchange_n(&r->key, &expected, key, false,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        cur = expected;
+      else
+        cur = key;
+    }
+    if (cur == key) {
+      __atomic_add_fetch(&r->count, 1, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+  __atomic_add_fetch(&rip_dropped, 1, __ATOMIC_RELAXED);
+}
+
+static char *put_hex(char *p, char *end, uint64_t v) {
+  static const char digits[] = "0123456789abcdef";
+  char tmp[16];
+  int n = 0;
+  do { tmp[n++] = digits[v & 15]; v >>= 4; } while (v && n < 16);
+  if (p < end) *p++ = '0';
+  if (p < end) *p++ = 'x';
+  while (n && p < end) *p++ = tmp[--n];
+  return p;
+}
+
+static void kprof_dump_rips(char *line, char *end);
+static uint64_t tsc0, ms0;
 
 uint32_t kprof_slot_of(const struct interrupt_frame *f) {
   if (f->int_no == 0x80)
@@ -143,6 +186,36 @@ static void kprof_dump(void) {
     s->calls = s->handoffs = 0;
     s->wait_cycles = s->call_cycles = s->svc_cycles = 0;
   }
+  kprof_dump_rips(line, end);
+}
+
+/* Les seize tranches Ring 3 les plus échantillonnées, puis remise à zéro. */
+static void kprof_dump_rips(char *line, char *end) {
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < KPROF_RIP_SLOTS; i++) total += rips[i].count;
+  char *p = line;
+  p = put_str(p, end, "user samples "); p = put_u64(p, end, total);
+  p = put_str(p, end, " dropped "); p = put_u64(p, end, rip_dropped);
+  *p = 0;
+  klog(LOG_INFO, "KPROF", line);
+  for (int rank = 0; rank < 16; rank++) {
+    int best = -1;
+    uint64_t best_count = 0;
+    for (uint32_t i = 0; i < KPROF_RIP_SLOTS; i++)
+      if (rips[i].key && rips[i].count > best_count) { best = (int)i; best_count = rips[i].count; }
+    if (best < 0) break;
+    p = line;
+    p = put_str(p, end, "rip "); p = put_hex(p, end, (rips[best].key - 1) << 8);
+    p = put_str(p, end, " samples "); p = put_u64(p, end, best_count);
+    *p = 0;
+    klog(LOG_INFO, "KPROF", line);
+    rips[best].count = 0;
+  }
+  for (uint32_t i = 0; i < KPROF_RIP_SLOTS; i++) {
+    __atomic_store_n(&rips[i].count, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&rips[i].key, 0, __ATOMIC_RELAXED);
+  }
+  rip_dropped = 0;
 }
 
 static void kprof_thread(void *arg) {

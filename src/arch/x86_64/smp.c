@@ -669,6 +669,7 @@ uint64_t smp_ap_trap(struct interrupt_frame *f, uint64_t index) {
   }
 
   if (vec == SMP_VEC_TIMER) {
+    kprof_sample_user(f->rip);
     t->cpu_ticks += elapsed;
     c->busy_ticks += elapsed;
     if (t->time_slice_remaining > elapsed) t->time_slice_remaining -= elapsed;

@@ -27,6 +27,8 @@ void kprof_handoff(uint32_t slot, uint64_t wait_cycles, uint64_t svc_cycles);
 void kprof_syscall(uint32_t slot, uint64_t cycles);
 /* Tick du BSP : 0 = idle, 1 = Ring 3, 2 = noyau. */
 void kprof_bsp_tick(int mode);
+/* Échantillon Ring 3 au tick timer (RIP utilisateur), tout CPU. */
+void kprof_sample_user(uint64_t rip);
 void kprof_init(void);
 bool kprof_enabled(void);
 

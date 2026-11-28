@@ -175,8 +175,9 @@ uint64_t timer_handler_preempt(void *frame)
 
     if (kprof_enabled()) {
         thread_t *cur = thread_current();
-        kprof_bsp_tick(thread_is_idle(cur) ? 0
-                       : ((((interrupt_frame_t *)frame)->cs & 3) == 3 ? 1 : 2));
+        interrupt_frame_t *f = (interrupt_frame_t *)frame;
+        kprof_bsp_tick(thread_is_idle(cur) ? 0 : ((f->cs & 3) == 3 ? 1 : 2));
+        if ((f->cs & 3) == 3) kprof_sample_user(f->rip);
     }
 
     /* Gestion du temps et réveil des threads endormis */
