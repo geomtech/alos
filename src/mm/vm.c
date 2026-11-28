@@ -921,12 +921,20 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
   bool zero_fill_tail = area->zero_fill_tail;
   open_file_description_t *file = area->file;
   uint64_t image_read_size = 0;
+  uint64_t read_base = page;
   if (zero_fill_tail && file) {
-    /* Progresser jusqu'à la fin du lot précédent indique une lecture
-     * séquentielle. Un lot de 32 pages couvre la rafale DMA ATA de 128 Kio. */
-    image_read_size = (page == area->image_read_ahead_end ? 32 : 8) * PAGE_SIZE;
-    if (image_read_size > area_end - page) image_read_size = area_end - page;
-    area->image_read_ahead_end = page + image_read_size;
+    /* Lecture autour de la faute (read-around de Linux, filemap_fault) :
+     * fenêtre de 128 Kio alignée contenant la page, soit une rafale DMA ATA.
+     * Le code d'un gros binaire (content_shell) est touché par sauts : lire
+     * seulement vers l'avant laissait une faute, donc un aller-retour disque
+     * servi par le BSP, toutes les 8 pages. */
+    const uint64_t window = 32 * PAGE_SIZE;
+    read_base = page & ~(window - 1);
+    if (read_base < area_start) read_base = area_start;
+    image_read_size = window - (read_base & (window - 1));
+    if (image_read_size > area_end - read_base)
+      image_read_size = area_end - read_base;
+    area->image_read_ahead_end = read_base + image_read_size;
   }
   shm_object_t *shared = area->shared;
   page_cache_t *cache = area->cache;
@@ -941,10 +949,11 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
     uint8_t *buffer = kmalloc(read_size);
     if (!buffer && read_size > PAGE_SIZE) {
       read_size = PAGE_SIZE;
+      read_base = page;
       buffer = kmalloc(read_size);
     }
     if (!buffer) goto failure;
-    uint64_t backing_offset = area_offset + page - area_start;
+    uint64_t backing_offset = area_offset + read_base - area_start;
     uint64_t backing_bytes = 0;
     if (backing_offset < file_backing_end)
       backing_bytes = file_backing_end - backing_offset;
@@ -955,12 +964,15 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
       if (read != (int)backing_bytes && read_size > PAGE_SIZE) {
         /* Une erreur dans le préchargement laisse une chance à la page demandée. */
         read_size = PAGE_SIZE;
+        read_base = page;
+        backing_offset = area_offset + page - area_start;
+        backing_bytes = backing_offset < file_backing_end
+                            ? file_backing_end - backing_offset : 0;
         if (backing_bytes > PAGE_SIZE) backing_bytes = PAGE_SIZE;
-        if (read < (int)backing_bytes)
-          read = vfs_read(file->vfs_node, (uint32_t)backing_offset,
-                          (uint32_t)backing_bytes, buffer);
-        else
-          read = (int)backing_bytes;
+        read = backing_bytes
+                   ? vfs_read(file->vfs_node, (uint32_t)backing_offset,
+                              (uint32_t)backing_bytes, buffer)
+                   : 0;
       }
       if (read != (int)backing_bytes) {
         kfree(buffer);
@@ -970,14 +982,14 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
     memset(buffer + backing_bytes, 0, read_size - backing_bytes);
     uint64_t mapped = 0;
     for (uint64_t offset = 0; offset < read_size; offset += PAGE_SIZE) {
-      uint64_t target = page + offset;
+      uint64_t target = read_base + offset;
       void *page_alloc = pmm_alloc_block();
       if (!page_alloc) {
         if (target == page) {
           kfree(buffer);
           goto failure;
         }
-        break;
+        continue; /* la page fautive peut encore suivre dans la fenêtre */
       }
       memcpy(page_alloc, buffer + offset, PAGE_SIZE);
       uint64_t phys = pmm_virt_to_phys(page_alloc);
@@ -996,7 +1008,7 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
           kfree(buffer);
           goto failure;
         }
-        break;
+        continue;
       }
       process_note_resident_pages(process, 1);
       spinlock_irqrestore(&process->vm_lock, vm_flags);
