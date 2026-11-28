@@ -1762,6 +1762,14 @@ bool syscall_try_ap_fast(struct interrupt_frame *frame) {
     frame->rax = (uint64_t)((uint32_t)timer_get_uptime_ms() * 1000U);
     return true;
 
+  case SYS_GETENTROPY: {
+    int64_t res;
+    if (!entropy_try_ap((void *)frame->rdi, (size_t)frame->rsi, &res))
+      return false;
+    frame->rax = (uint64_t)res;
+    return true;
+  }
+
   case SYS_CLOCK_GETTIME: {
     uint64_t ms;
     if (frame->rdi == CLOCK_MONOTONIC || frame->rdi == CLOCK_BOOTTIME ||

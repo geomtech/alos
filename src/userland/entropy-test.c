@@ -52,6 +52,11 @@ int main(int argc, char **argv) {
     CHECK(getentropy(bytes, 256) == 0);
     CHECK(bytes[256] == 0xa5);
     CHECK(getentropy(pages, 256) == 0);
+    /* Deux tirages successifs (CRNG à effacement de clé) diffèrent. */
+    unsigned char again[256];
+    CHECK(getentropy(again, sizeof(again)) == 0);
+    CHECK(memcmp(again, bytes, sizeof(again)) != 0);
+    CHECK(memcmp(again, pages, sizeof(again)) != 0);
     pthread_t threads[4];
     for (unsigned i = 0; i < 4; i++)
         CHECK(pthread_create(&threads[i], NULL, worker, NULL) == 0);
