@@ -716,13 +716,23 @@ uint64_t smp_bsp_resched(struct interrupt_frame *f) {
 }
 
 /* Sortie d'un appel système natif du BSP : un thread dont l'affinité exclut le
- * CPU 0 ne doit pas reprendre en Ring 3 sur le BSP. */
+ * CPU 0 ne doit pas reprendre en Ring 3 sur le BSP. Un thread qui a dormi
+ * dans l'appel est confié à un AP inactif plutôt que de rester sur le BSP
+ * (sinon les threads s'y accumulent : chaque attente suivante reprend là). */
 uint64_t smp_bsp_syscall_exit(struct interrupt_frame *f) {
   thread_t *t = thread_current();
-  if (t == NULL || (f->cs & 3) != 3 || (t->cpu_affinity & 1u)) return 0;
+  if (t == NULL || (f->cs & 3) != 3) return 0;
+  bool slept = t->sys_slept;
+  t->sys_slept = 0;
   if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return 0;
+  if ((t->cpu_affinity & 1u) && !(slept && smp_should_offload(t))) return 0;
   __asm__ volatile("cli" ::: "memory");
   return scheduler_preempt_force(f);
+}
+
+bool smp_idle_ap_for(uint32_t affinity) {
+  if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return false;
+  return (__atomic_load_n(&idle_mask, __ATOMIC_ACQUIRE) & affinity & ~1u) != 0;
 }
 
 int smp_should_offload(struct thread *t) {

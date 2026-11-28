@@ -1904,9 +1904,14 @@ static void syscall_dispatch_one(syscall_regs_t *regs);
 void syscall_dispatcher(syscall_regs_t *regs) {
   uint32_t slot = regs->rax < KPROF_SYSCALLS ? (uint32_t)regs->rax
                                              : KPROF_SYSCALLS - 1;
+  thread_t *t = thread_current();
+  uint64_t switches = t ? t->context_switches : 0;
   uint64_t start = kprof_rdtsc();
   syscall_dispatch_one(regs);
   kprof_syscall(slot, kprof_rdtsc() - start);
+  /* Repris après un sommeil : smp_bsp_syscall_exit peut le confier à un AP
+   * inactif, comme Linux choisit un CPU libre au réveil (select_idle_sibling). */
+  if (t && t->context_switches != switches) t->sys_slept = 1;
 }
 
 static void syscall_dispatch_one(syscall_regs_t *regs) {

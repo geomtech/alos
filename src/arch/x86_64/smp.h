@@ -80,6 +80,8 @@ uint32_t smp_this_cpu_id(void);
 void smp_init(void);
 /* Mot présent dans la ligne de commande noyau Limine. */
 bool smp_cmdline_has(const char *word);
+/* Un AP inactif compatible avec ce masque d'affinité existe. */
+bool smp_idle_ap_for(uint32_t affinity);
 
 /*
  * Autorise les AP à exécuter des threads Ring 3 (après

@@ -261,6 +261,7 @@ struct thread {
     /* futex_wait garé depuis un AP (futex.c) : rsp est la trame Ring 3,
      * le résultat est déjà dans rax. Protégé par g_futex_lock. */
     void *futex_park_slot;
+    uint8_t sys_slept;                  /* l'appel système courant a dormi (BSP) */
     uint64_t futex_park_deadline;       /* tick d'expiration, 0 = aucun */
     thread_t *futex_park_next;          /* liste des attentes datées */
     thread_t *futex_park_prev;

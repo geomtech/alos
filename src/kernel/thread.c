@@ -1299,7 +1299,15 @@ static thread_t *scheduler_pick_next_nolock(void) {
     for (thread_t *thread = g_run_queues[pri].head; thread;
          thread = thread->sched_next) {
       if (thread->smp_user_ready) {
-        if (!user && (thread->cpu_affinity & 1u)) user = thread;
+        /* Un AP inactif la prendra (réveillé ici, son timer peut être
+         * arrêté) : garder le BSP pour le noyau. L'AP prend le verrou de la
+         * file après notre retour ; le BSP ne l'attend jamais. */
+        if (!user && (thread->cpu_affinity & 1u)) {
+          if (smp_idle_ap_for(thread->cpu_affinity))
+            smp_kick_idle_ap(thread->cpu_affinity);
+          else
+            user = thread;
+        }
         continue;
       }
       user = thread;
