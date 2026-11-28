@@ -1286,18 +1286,28 @@ void scheduler_tick(void) {
  * Le BSP ignore les threads Ring 3 publiés dont l'affinité exclut le CPU 0 ;
  * un thread non publié nécessite toujours le noyau, donc le BSP. */
 static thread_t *scheduler_pick_next_nolock(void) {
-  /* Parcourir les priorités de la plus haute à la plus basse */
+  /* Parcourir les priorités de la plus haute à la plus basse. À priorité
+   * égale, le travail que seul le BSP peut faire (transferts d'AP, reprises
+   * au milieu d'un appel noyau) passe avant une trame Ring 3 qu'un AP peut
+   * aussi exécuter : un appel système transféré n'attend plus derrière les
+   * threads utilisateur de la file. */
   for (int pri = THREAD_PRIORITY_COUNT - 1; pri >= THREAD_PRIORITY_IDLE;
        pri--) {
+    thread_t *user = NULL;
     for (thread_t *thread = g_run_queues[pri].head; thread;
          thread = thread->sched_next) {
-      if (thread->smp_user_ready && !(thread->cpu_affinity & 1u)) continue;
-
-      scheduler_unlink_nolock(thread);
-      thread->smp_user_ready = 0;
-      thread->last_cpu = 0;
-
-      return thread;
+      if (thread->smp_user_ready) {
+        if (!user && (thread->cpu_affinity & 1u)) user = thread;
+        continue;
+      }
+      user = thread;
+      break;
+    }
+    if (user) {
+      scheduler_unlink_nolock(user);
+      user->smp_user_ready = 0;
+      user->last_cpu = 0;
+      return user;
     }
   }
 

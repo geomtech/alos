@@ -122,7 +122,8 @@ static void kprof_dump(void) {
     int best = -1;
     uint64_t best_cost = 0;
     for (uint32_t i = 0; i < KPROF_SLOTS; i++) {
-      uint64_t cost = d[i].wait_cycles + d[i].call_cycles;
+      uint64_t cost = d[i].wait_cycles + d[i].call_cycles +
+                      (i >= KPROF_SYSCALLS ? d[i].svc_cycles : 0);
       if ((d[i].calls || d[i].handoffs) && cost >= best_cost) { best = (int)i; best_cost = cost; }
     }
     if (best < 0) break;
@@ -134,12 +135,13 @@ static void kprof_dump(void) {
     p = put_str(p, end, " call_us "); p = put_u64(p, end, cycles_to_us(s->call_cycles, per_ms));
     p = put_str(p, end, " handoffs "); p = put_u64(p, end, s->handoffs);
     p = put_str(p, end, " wait_us "); p = put_u64(p, end, cycles_to_us(s->wait_cycles, per_ms));
+    p = put_str(p, end, " svc_us "); p = put_u64(p, end, cycles_to_us(s->svc_cycles, per_ms));
     p = put_str(p, end, " avg_wait_us ");
     p = put_u64(p, end, s->handoffs ? cycles_to_us(s->wait_cycles, per_ms) / s->handoffs : 0);
     *p = 0;
     klog(LOG_INFO, "KPROF", line);
     s->calls = s->handoffs = 0;
-    s->wait_cycles = s->call_cycles = 0;
+    s->wait_cycles = s->call_cycles = s->svc_cycles = 0;
   }
 }
 
