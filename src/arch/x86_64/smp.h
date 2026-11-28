@@ -151,4 +151,9 @@ uint32_t smp_get_lapic_ticks_per_ms(void);
 /* Arrêt noyau explicite (BSP + AP) quand la sûreté SMP ne peut être garantie. */
 void smp_panic(const char *reason) __attribute__((noreturn));
 
+/* NMI du détecteur de blocage dur : écrit l'état du BSP sur COM1. Retourne
+ * false si la NMI ne vient pas du détecteur. */
+struct interrupt_frame;
+bool smp_lockup_nmi(struct interrupt_frame *f);
+
 #endif /* X86_64_SMP_H */

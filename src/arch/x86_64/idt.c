@@ -3,6 +3,7 @@
 #include "apic.h"
 #include "gdt.h"
 #include "io.h"
+#include "smp.h"
 #include "../../kernel/klog.h"
 #include "../../kernel/console.h"
 #include "../../kernel/process.h"
@@ -270,6 +271,9 @@ void exception_handler_cr2(struct interrupt_frame *frame, uint64_t cr2)
     uint64_t int_no = frame->int_no;
     uint64_t error_code = frame->error_code;
     
+    /* NMI du détecteur de blocage dur (smp.c) : journal puis reprise. */
+    if (int_no == 2 && smp_lockup_nmi(frame)) return;
+
     /* Page Fault (exception 14) */
     if (int_no == 14) {
         uint64_t fault_addr = cr2;

@@ -59,6 +59,7 @@
 #define LAPIC_LVT_MASKED 0x10000
 #define LAPIC_TIMER_PERIODIC (1u << 17)
 #define LAPIC_ICR_ASSERT 0x4000
+#define LAPIC_ICR_NMI 0x400 /* livraison NMI (vecteur ignoré) */
 #define LAPIC_ICR_PENDING (1u << 12)
 #define X2APIC_MSR(reg) (0x800 + ((reg) >> 4))
 
@@ -410,8 +411,8 @@ static void ap_release_mm(struct smp_cpu *c) {
 }
 
 static void ap_stop_idle_timer(struct smp_cpu *c) {
-  /* L'AP 1 reste le chien de garde des IRQ du BSP en mode PIC. */
-  if (!c->sched_timer_running || (c->cpu_id == 1 && !apic_is_active())) return;
+  /* L'AP 1 garde aussi le détecteur de blocage dur du BSP. */
+  if (!c->sched_timer_running || c->cpu_id == 1) return;
   lapic_write(c->x2apic, LAPIC_REG_TIMER_INIT, 0);
   c->sched_timer_running = false;
 }
@@ -564,7 +565,112 @@ static uint32_t wd_stall;
 static volatile uint32_t pic_kick_req;
 static volatile uint32_t pic_kick_count;
 
+/*
+ * Détecteur de blocage dur du BSP, d'après le watchdog NMI de Linux
+ * (kernel/watchdog_hld.c) : l'AP 1 compte ses ticks ; si le BSP n'a ni reçu
+ * de tick ni changé de thread pendant LOCKUP_TICKS, il lui envoie une NMI.
+ * Le BSP écrit alors son état directement sur COM1 (aucun verrou : klog peut
+ * être celui qui bloque), puis reprend. Un BSP en Ring 3 ou dans idle n'est
+ * pas bloqué : la NMI est ignorée.
+ */
+#define LOCKUP_TICKS 4000u
+#define LOCKUP_MAX_REPORTS 4u
+static uint64_t lk_last_ticks, lk_last_switches;
+static thread_t *lk_last_thread;
+static uint32_t lk_stall, lk_reports;
+static volatile uint32_t lockup_nmi_req;
+
+static void bsp_lockup_watchdog(void) {
+  if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return;
+  thread_t *cur = __atomic_load_n(&cpus[0].current, __ATOMIC_RELAXED);
+  uint64_t ticks = timer_get_irq_count();
+  uint64_t switches = cur ? cur->context_switches : 0;
+  if (ticks != lk_last_ticks && (cur != lk_last_thread ||
+                                 switches != lk_last_switches || thread_is_idle(cur))) {
+    lk_last_ticks = ticks;
+    lk_last_thread = cur;
+    lk_last_switches = switches;
+    lk_stall = 0;
+    return;
+  }
+  if (cur != lk_last_thread || switches != lk_last_switches) {
+    lk_last_thread = cur;
+    lk_last_switches = switches;
+    lk_stall = 0;
+    return;
+  }
+  if (++lk_stall < LOCKUP_TICKS || lk_reports >= LOCKUP_MAX_REPORTS) return;
+  lk_stall = 0;
+  __atomic_store_n(&lockup_nmi_req, 1, __ATOMIC_SEQ_CST);
+  lapic_send_ipi(cpus[0].lapic_id, LAPIC_ICR_NMI);
+}
+
+static void raw_putc(char ch) {
+  for (uint32_t i = 0; i < 100000 && !(inb(0x3FD) & 0x20); i++)
+    __asm__ volatile("pause");
+  outb(0x3F8, (uint8_t)ch);
+}
+
+static void raw_puts(const char *str) {
+  while (*str) raw_putc(*str++);
+}
+
+static void raw_hex(uint64_t v) {
+  static const char digits[] = "0123456789abcdef";
+  raw_puts("0x");
+  for (int shift = 60; shift >= 0; shift -= 4) raw_putc(digits[(v >> shift) & 15]);
+}
+
+static void raw_kv(const char *key, uint64_t v) {
+  raw_puts(key);
+  raw_hex(v);
+}
+
+bool smp_lockup_nmi(struct interrupt_frame *f) {
+  if (!__atomic_exchange_n(&lockup_nmi_req, 0, __ATOMIC_SEQ_CST)) return false;
+  thread_t *t = thread_current();
+  if ((f->cs & 3) == 3 || thread_is_idle(t)) return true;
+  lk_reports++;
+  raw_puts("\n[LOCKUP] BSP sans progres depuis ~4 s");
+  raw_kv(" rip=", f->rip);
+  raw_kv(" rsp=", f->rsp);
+  raw_kv(" rflags=", f->rflags);
+  raw_kv(" ticks=", timer_get_irq_count());
+  raw_puts("\n[LOCKUP] thread ");
+  if (t) {
+    raw_puts(t->name);
+    raw_kv(" tid=", t->tid);
+    raw_kv(" state=", (uint64_t)t->state);
+  }
+  raw_kv(" rax=", f->rax);
+  raw_kv(" rdi=", f->rdi);
+  raw_kv(" rsi=", f->rsi);
+  raw_puts("\n[LOCKUP] pile (adresses .text) :");
+  const uint64_t *sp = (const uint64_t *)f->rsp;
+  uint64_t words = (0x2000 - (f->rsp & 0xFFF)) / 8;
+  for (uint64_t i = 0, n = 0; i < words && n < 24; i++) {
+    uint64_t v = sp[i];
+    if (v >= 0xFFFFFFFF80000000ULL && v < 0xFFFFFFFF80800000ULL) {
+      raw_putc(' ');
+      raw_hex(v);
+      n++;
+    }
+  }
+  for (uint32_t i = 1; i <= ap_last_index; i++) {
+    thread_t *a = cpus[i].current;
+    raw_kv("\n[LOCKUP] cpu ", i);
+    raw_kv(" state=", __atomic_load_n(&cpus[i].state, __ATOMIC_RELAXED));
+    raw_kv(" idle=", (__atomic_load_n(&idle_mask, __ATOMIC_RELAXED) >> i) & 1);
+    raw_kv(" tid=", a ? a->tid : 0);
+    raw_kv(" flush_req=", cpus[i].flush_req);
+    raw_kv(" flush_ack=", cpus[i].flush_ack);
+  }
+  raw_puts("\n");
+  return true;
+}
+
 static void bsp_tick_watchdog(void) {
+  bsp_lockup_watchdog();
   if (apic_is_active()) return;
   if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return;
   uint64_t ticks = timer_get_irq_count();
