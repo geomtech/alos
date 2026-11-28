@@ -1,0 +1,14 @@
+diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
+--- a/content/shell/app/shell_main_delegate.cc
++++ b/content/shell/app/shell_main_delegate.cc
+@@ -101,8 +101,8 @@
+ #endif
+ };
+ 
+-#if !BUILDFLAG(IS_FUCHSIA)
+-content::ShellCrashReporterClient& GetShellCrashReporterClient() {
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_ALOS)
++content::ShellCrashReporterClient& GetShellCrashReporterClient() {
+   static base::NoDestructor<content::ShellCrashReporterClient>
+       shell_crash_client;
+   return *shell_crash_client;

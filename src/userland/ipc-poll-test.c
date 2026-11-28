@@ -51,7 +51,7 @@ int main(void) {
   CHECK(ipc_send(client, &message) == 0);
   CHECK(poll_one(server, POLLIN, 0) == POLLIN);
   ipc_message_t incoming = {.attachment_fd = -1};
-  CHECK(ipc_receive(server, &incoming, IPC_NONBLOCK) == 0);
+  CHECK(ipc_receive(server, &incoming, IPC_NONBLOCK) == 1);
   CHECK(incoming.length == 3 && memcmp(incoming.data, "abc", 3) == 0);
   CHECK(poll_one(server, POLLIN, 0) == 0);
 
@@ -68,7 +68,7 @@ int main(void) {
   CHECK(epoll_ctl(epfd, EPOLL_CTL_ADD, server, &event) == 0);
   struct epoll_event out;
   CHECK(epoll_wait(epfd, &out, 1, 0) == 1 && (out.events & EPOLLIN));
-  CHECK(ipc_receive(server, &incoming, IPC_NONBLOCK) == 0);
+  CHECK(ipc_receive(server, &incoming, IPC_NONBLOCK) == 1);
   CHECK(incoming.length == 1 && incoming.data[0] == 'w');
   CHECK(epoll_wait(epfd, &out, 1, 0) == 0);
   close(epfd);

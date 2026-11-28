@@ -1,0 +1,43 @@
+diff --git a/third_party/blink/common/chrome_debug_urls.cc b/third_party/blink/common/chrome_debug_urls.cc
+--- a/third_party/blink/common/chrome_debug_urls.cc
++++ b/third_party/blink/common/chrome_debug_urls.cc
+@@ -18,7 +18,7 @@
+ #if BUILDFLAG(IS_WIN)
+ #include "base/debug/invalid_access_win.h"
+ #include "base/process/kill.h"
+-#elif BUILDFLAG(IS_POSIX)
++#elif BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ALOS)
+ #include <signal.h>
+ #elif BUILDFLAG(IS_FUCHSIA)
+ #include <zircon/syscalls.h>
+@@ -37,9 +37,13 @@ bool IsRendererDebugURL(const GURL& url) {
+   if (!url.SchemeIs("chrome"))
+     return false;
+ 
++#if !BUILDFLAG(IS_ALOS)
++  if (url == kChromeUIKillURL)
++    return true;
++#endif
+   if (url == kChromeUICheckCrashURL || url == kChromeUIBadCastCrashURL ||
+       url == kChromeUICrashURL || url == kChromeUIDumpURL ||
+-      url == kChromeUIKillURL || url == kChromeUIHangURL ||
++      url == kChromeUIHangURL ||
+       url == kChromeUIShorthangURL || url == kChromeUIMemoryExhaustURL ||
+       url == kChromeUICrashRustURL) {
+     return true;
+@@ -145,6 +149,7 @@ void HandleChromeDebugURL(const GURL& url) {
+     // base::debug::SetDumpWithoutCrashingFunction.  Refer to the documentation
+     // of base::debug::DumpWithoutCrashing for more details.
+     base::debug::DumpWithoutCrashing();
++#if !BUILDFLAG(IS_ALOS)
+   } else if (url == kChromeUIKillURL) {
+     LOG(ERROR) << "Intentionally terminating current process because user"
+                   " navigated to "
+@@ -161,6 +166,7 @@ void HandleChromeDebugURL(const GURL& url) {
+ #else
+ #error Unsupported platform
+ #endif
++#endif  // !BUILDFLAG(IS_ALOS)
+   } else if (url == kChromeUIHangURL) {
+     LOG(ERROR) << "Intentionally hanging ourselves with sleep infinite loop"
+                << " because user navigated to " << url.spec();

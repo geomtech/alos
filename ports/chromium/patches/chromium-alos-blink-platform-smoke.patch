@@ -1,0 +1,13 @@
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -340,6 +340,9 @@ component("platform") {
+   visibility = [
+     "//third_party/blink/*",
+     "//tools/privacy_budget/font_indexer:*",
+   ]
++  if (is_alos) {
++    visibility += [ "//alos_native/blink:blink_platform_smoke" ]
++  }
+   output_name = "blink_platform"
+ 

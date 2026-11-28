@@ -1,0 +1,181 @@
+diff --git a/third_party/blink/public/common/tokens/BUILD.gn b/third_party/blink/public/common/tokens/BUILD.gn
+index b40bf40455..8d3f45b853 100644
+--- a/third_party/blink/public/common/tokens/BUILD.gn
++++ b/third_party/blink/public/common/tokens/BUILD.gn
+@@ -2,11 +2,9 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-source_set("tokens_headers") {
++source_set("token_types") {
+   configs += [ "//third_party/blink/common:blink_common_implementation" ]
+ 
+-  # Note that tokens_mojom_traits.h and tokens_mojom_traits_helper.h
+-  # are in the //third_party/blink/public/mojom/tokens:tokens_traits target.
+   public = [
+     "multi_token.h",
+     "multi_token_internal.h",
+@@ -15,6 +13,15 @@ source_set("tokens_headers") {
+ 
+   public_deps = [
+     "//base",
++    "//ui/base/clipboard:clipboard_token",
++  ]
++}
++
++source_set("tokens_headers") {
++  # Note that tokens_mojom_traits.h and tokens_mojom_traits_helper.h
++  # are in the //third_party/blink/public/mojom/tokens:tokens_traits target.
++  public_deps = [
++    ":token_types",
+     "//mojo/public/cpp/base",
+     "//mojo/public/cpp/bindings",
+     "//mojo/public/cpp/system",
+diff --git a/third_party/blink/renderer/platform/wtf/BUILD.gn b/third_party/blink/renderer/platform/wtf/BUILD.gn
+index 1b24575a83..2cafc9317d 100644
+--- a/third_party/blink/renderer/platform/wtf/BUILD.gn
++++ b/third_party/blink/renderer/platform/wtf/BUILD.gn
+@@ -17,6 +17,7 @@ visibility = [
+   "//:gn_all",
+   "//mojo/public/cpp/bindings/*",
+   "//third_party/blink/*",
++  "//alos_native/blink:blink_wtf_smoke",
+ ]
+ 
+ config("wtf_config") {
+@@ -224,18 +225,16 @@ component("wtf") {
+ 
+   deps = [
+     "//base/allocator:buildflags",
+-    "//third_party/blink/public/common",
+     "//third_party/modp_b64",
+     "//third_party/rapidhash",
+-
+-    # TODO(tkent): WTF should not depend on it.
+-    "//third_party/blink/public/common:headers",
+   ]
+ 
+   public_deps = [
+     "//base",
+     "//base/third_party/double_conversion",
+     "//components/crash/core/common:crash_key",
++    "//mojo/public/cpp/base",
++    "//third_party/blink/public/common/tokens:token_types",
+     "//third_party/icu",
+   ]
+ 
+diff --git a/third_party/blink/renderer/platform/wtf/stack_util.cc b/third_party/blink/renderer/platform/wtf/stack_util.cc
+index 2d7d41206b..e58a6b0ca4 100644
+--- a/third_party/blink/renderer/platform/wtf/stack_util.cc
++++ b/third_party/blink/renderer/platform/wtf/stack_util.cc
+@@ -39,7 +39,8 @@ size_t GetUnderestimatedStackSize() {
+ // correctly for the main thread.
+ 
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FREEBSD) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FREEBSD) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_ALOS)
+   // pthread_getattr_np() can fail if the thread is not invoked by
+   // pthread_create() (e.g., the main thread of blink_unittests).
+   // If so, a conservative size estimate is returned.
+@@ -112,7 +113,7 @@ thread_local void* thread_stack_start = nullptr;
+ 
+ void* GetStackStartImpl() {
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FREEBSD) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_FREEBSD) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS)
+   pthread_attr_t attr;
+   int error;
+ #if BUILDFLAG(IS_FREEBSD)
+diff --git a/third_party/blink/renderer/platform/wtf/text/encoding_tables.cc b/third_party/blink/renderer/platform/wtf/text/encoding_tables.cc
+index 7f6359105e..d48cd73fe0 100644
+--- a/third_party/blink/renderer/platform/wtf/text/encoding_tables.cc
++++ b/third_party/blink/renderer/platform/wtf/text/encoding_tables.cc
+@@ -32,9 +32,7 @@
+ #include <mutex>
+ 
+ #include "base/containers/span.h"
+-#include "base/feature_list.h"
+ #include "base/types/to_address.h"
+-#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/platform/wtf/assertions.h"
+ #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
+ #include "third_party/blink/renderer/platform/wtf/text/text_codec_icu.h"
+diff --git a/third_party/blink/renderer/platform/wtf/text/text_codec_cjk.cc b/third_party/blink/renderer/platform/wtf/text/text_codec_cjk.cc
+index 1c00c45a3b..2c96994490 100644
+--- a/third_party/blink/renderer/platform/wtf/text/text_codec_cjk.cc
++++ b/third_party/blink/renderer/platform/wtf/text/text_codec_cjk.cc
+@@ -27,10 +27,8 @@
+ 
+ #include <utility>
+ 
+-#include "base/feature_list.h"
+ #include "base/functional/function_ref.h"
+ #include "base/memory/ptr_util.h"
+-#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
+ #include "third_party/blink/renderer/platform/wtf/text/encoding_tables.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_concatenate.h"
+diff --git a/third_party/blink/renderer/platform/wtf/text/text_codec_icu.cc b/third_party/blink/renderer/platform/wtf/text/text_codec_icu.cc
+index 8f53415c51..a86320c31e 100644
+--- a/third_party/blink/renderer/platform/wtf/text/text_codec_icu.cc
++++ b/third_party/blink/renderer/platform/wtf/text/text_codec_icu.cc
+@@ -33,11 +33,9 @@
+ 
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
+-#include "base/feature_list.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/notreached.h"
+ #include "base/types/to_address.h"
+-#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/character_names.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_view.h"
+diff --git a/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc b/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc
+index c92e245d11..eec8eb1218 100644
+--- a/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc
++++ b/third_party/blink/renderer/platform/wtf/text/text_encoding_registry.cc
+@@ -31,10 +31,8 @@
+ 
+ #include "base/compiler_specific.h"
+ #include "base/dcheck_is_on.h"
+-#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/synchronization/lock.h"
+-#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/platform/wtf/hash_map.h"
+ #include "third_party/blink/renderer/platform/wtf/hash_set.h"
+ #include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
+diff --git a/ui/base/clipboard/BUILD.gn b/ui/base/clipboard/BUILD.gn
+index 50cfe64442..1a3614072a 100644
+--- a/ui/base/clipboard/BUILD.gn
++++ b/ui/base/clipboard/BUILD.gn
+@@ -86,6 +86,11 @@ source_set("url_file_parser") {
+   deps = [ "//base" ]
+ }
+ 
++source_set("clipboard_token") {
++  public = [ "clipboard_sequence_number_token.h" ]
++  public_deps = [ "//base" ]
++}
++
+ component("clipboard") {
+   output_name = "ui_base_clipboard"
+ 
+@@ -100,7 +105,6 @@ component("clipboard") {
+     "clipboard_monitor.h",
+     "clipboard_observer.cc",
+     "clipboard_observer.h",
+-    "clipboard_sequence_number_token.h",
+     "clipboard_util.cc",
+     "clipboard_util.h",
+     "custom_data_helper.cc",
+@@ -164,6 +168,7 @@ component("clipboard") {
+   ]
+ 
+   public_deps = [
++    ":clipboard_token",
+     ":clipboard_types",
+     ":file_info",
+     "//skia",

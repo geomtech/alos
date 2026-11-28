@@ -52,6 +52,8 @@ static bool parse_manifest(const char *path, desktop_app_t *app) {
       strncpy(app->name, line + 5, sizeof(app->name) - 1);
     } else if (strncmp(line, "Exec=", 5) == 0) {
       strncpy(app->executable, line + 5, sizeof(app->executable) - 1);
+    } else if (strncmp(line, "Args=", 5) == 0) {
+      strncpy(app->arguments, line + 5, sizeof(app->arguments) - 1);
     }
   }
   return app->name[0] != '\0' &&
@@ -88,11 +90,23 @@ void desktop_launch_app(uint32_t index) {
   pid_t child = fork();
   if (child > 0) {
     g_desktop.child_count++;
+    (void)desktop_create_pending_window(g_desktop.apps[index].name, child);
     return;
   }
   if (child < 0) return;
 
-  char *argv[2] = {g_desktop.apps[index].executable, NULL};
+  char *argv[18];
+  char arguments[sizeof(g_desktop.apps[index].arguments)];
+  int argc = 0;
+  argv[argc++] = g_desktop.apps[index].executable;
+  strncpy(arguments, g_desktop.apps[index].arguments, sizeof(arguments) - 1);
+  arguments[sizeof(arguments) - 1] = '\0';
+  char *argument = strtok(arguments, " \t");
+  while (argument != NULL && argc < 16) {
+    argv[argc++] = argument;
+    argument = strtok(NULL, " \t");
+  }
+  argv[argc] = NULL;
   execve(g_desktop.apps[index].executable, argv, NULL);
   _exit(127);
 }

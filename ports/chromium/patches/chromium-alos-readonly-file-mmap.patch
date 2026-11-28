@@ -1,0 +1,32 @@
+diff --git a/base/files/memory_mapped_file_posix.cc b/base/files/memory_mapped_file_posix.cc
+--- a/base/files/memory_mapped_file_posix.cc
++++ b/base/files/memory_mapped_file_posix.cc
+@@ -71,6 +71,10 @@ bool MemoryMappedFile::MapFileRegionToMemory(
+   switch (access) {
+     case READ_ONLY:
+       prot |= PROT_READ;
++#if BUILDFLAG(IS_ALOS)
++      // ALOS supports private mappings for regular files.
++      flags = MAP_PRIVATE;
++#endif
+       break;
+ 
+     case READ_WRITE:
+@@ -130,7 +134,17 @@ void MemoryMappedFile::CloseHandles() {
+   ScopedBlockingCall scoped_blocking_call(FROM_HERE, BlockingType::MAY_BLOCK);
+ 
+   if (!bytes_.empty()) {
++#if BUILDFLAG(IS_ALOS)
++    int64_t aligned_start;
++    size_t aligned_size;
++    int32_t data_offset;
++    CalculateVMAlignedBoundaries(reinterpret_cast<intptr_t>(bytes_.data()),
++                                 bytes_.size(), &aligned_start, &aligned_size,
++                                 &data_offset);
++    munmap(reinterpret_cast<void*>(aligned_start), aligned_size);
++#else
+     munmap(bytes_.data(), bytes_.size());
++#endif
+   }
+   file_.Close();
+   bytes_ = base::span<uint8_t>();

@@ -1,5 +1,6 @@
 /* src/net/l4/udp.c - UDP Protocol Handler */
 #include "udp.h"
+#include "udp_socket.h"
 #include "dhcp.h"
 #include "dns.h"
 #include "../l3/ipv4.h"
@@ -39,36 +40,18 @@ void udp_handle_packet(ipv4_header_t* ip_hdr, uint8_t* data, int len)
     /* Calculer le pointeur vers le payload UDP */
     uint8_t* payload = data + UDP_HEADER_SIZE;
     int payload_len = udp_len - UDP_HEADER_SIZE;
-    (void)payload;      /* Éviter warning unused */
-    (void)payload_len;  /* Éviter warning unused */
-
-    /* Dispatcher selon le port de destination OU le port source pour les réponses */
-    switch (dest_port) {
-        case UDP_PORT_DHCP_CLIENT:
-            /* DHCP response - router vers le handler DHCP */
-            dhcp_handle_packet(NULL, payload, payload_len);
-            return;
-
-        case UDP_PORT_DNS:
-            /* DNS query (rare, on est client) */
-            dns_handle_packet(payload, payload_len);
-            return;
-
-        default:
-            break;
+    /* Sockets natifs d'abord ; les ports du DHCP et du DNS noyau leur sont
+     * reserves, le comportement historique ci-dessous est donc preserve. */
+    if (ip_hdr != NULL &&
+        udp_socket_deliver(ip_hdr->src_ip, ip_hdr->dest_ip, src_port, dest_port,
+                           payload, payload_len)) {
+        return;
     }
-    
-    /* Vérifier aussi le port SOURCE pour les réponses */
-    switch (src_port) {
-        case UDP_PORT_DNS:
-            /* DNS response (serveur répond depuis port 53) */
-            dns_handle_packet(payload, payload_len);
-            return;
 
-        default:
-            /* Pas de handler pour les autres ports, en clair, ils ne sont pas en écoute. */
-            break;
-    }
+    if (dest_port == UDP_PORT_DHCP_CLIENT)
+        dhcp_handle_packet(NULL, payload, payload_len);
+    else if (ip_hdr && src_port == DNS_PORT && dest_port == DNS_CLIENT_PORT)
+        dns_handle_packet(ip_hdr->src_ip, payload, payload_len);
 }
 
 /**

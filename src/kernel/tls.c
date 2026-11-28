@@ -27,6 +27,10 @@ int tls_setup_thread(process_t *process, thread_t *thread) {
   for (uint64_t offset = 0; offset < process->tls_file_size;) {
     uint64_t source = process->tls_image_address + offset;
     uint64_t phys = vmm_get_phys_addr(dir, source);
+    if (!phys) {
+      if (vm_handle_fault(process, source, 0) != VM_FAULT_HANDLED) goto fail;
+      phys = vmm_get_phys_addr(dir, source);
+    }
     if (!phys) goto fail;
     uint64_t chunk = PAGE_SIZE - (source & (PAGE_SIZE - 1));
     if (chunk > process->tls_file_size - offset)

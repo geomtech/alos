@@ -1,6 +1,8 @@
 /* src/kernel/timer.c - PIT Timer & RTC Driver Implementation */
 #include "timer.h"
 #include "thread.h"
+#include "../arch/x86_64/apic.h"
+#include "../arch/x86_64/cpu.h"
 #include "../arch/x86_64/io.h"
 #include "console.h"
 #include "fb_console.h"
@@ -10,8 +12,16 @@
  * Variables globales
  * =========================================== */
 
-/* Compteur de ticks depuis le démarrage */
+/* Compteur d'interruptions timer reçues par le BSP */
 static volatile uint64_t g_timer_ticks = 0;
+
+/* Horloge TSC (ms) : sous un hyperviseur, l'hôte peut regrouper les IRQ timer
+ * (QEMU/WHPX sous Windows : ~64 Hz au lieu de 1000 Hz). Le temps noyau ne doit
+ * donc pas dépendre du nombre d'interruptions reçues. 0 = TSC inutilisable,
+ * repli sur g_timer_ticks. */
+static uint64_t g_tsc_base = 0;
+static uint64_t g_tsc_per_ms = 0;
+static volatile uint64_t g_clock_last_ms = 0;
 
 /* Fréquence actuelle du timer en Hz */
 static uint32_t g_timer_frequency = TIMER_FREQUENCY;
@@ -77,6 +87,54 @@ static uint8_t days_in_month(uint8_t month, uint16_t year)
     return days[month - 1];
 }
 
+static inline uint64_t read_tsc(void)
+{
+    uint32_t low, high;
+    __asm__ volatile("rdtsc" : "=a"(low), "=d"(high));
+    return ((uint64_t)high << 32) | low;
+}
+
+/* TSC à fréquence constante : bit invariant, ou exécution sous hyperviseur
+ * (le TSC virtuel y suit le temps réel). */
+static bool tsc_is_constant(void)
+{
+    uint32_t a, b, c, d;
+    cpuid(1, &a, &b, &c, &d);
+    if (!(d & (1u << 4))) return false;
+    if (c & (1u << 31)) return true;
+    cpuid(0x80000000u, &a, &b, &c, &d);
+    if (a < 0x80000007u) return false;
+    cpuid(0x80000007u, &a, &b, &c, &d);
+    return (d & (1u << 8)) != 0;
+}
+
+/* Mesure le TSC sur 50 ms du canal 2 du PIT, lu par scrutation (port 0x61,
+ * sortie OUT2) : indépendant de la livraison des interruptions. */
+static uint64_t calibrate_tsc_per_ms(void)
+{
+    const uint32_t ms = 50;
+    const uint16_t latch = (uint16_t)(PIT_FREQUENCY * ms / 1000);
+    uint8_t saved = inb(0x61);
+    outb(0x61, (uint8_t)((saved & ~0x02) | 0x01));
+    outb(PIT_COMMAND, 0xB0);  /* canal 2, lobyte/hibyte, mode 0 */
+    outb(PIT_CHANNEL2, (uint8_t)(latch & 0xFF));
+    outb(PIT_CHANNEL2, (uint8_t)(latch >> 8));
+    uint64_t start = read_tsc();
+    uint64_t spins = 0;
+    while (!(inb(0x61) & 0x20)) {
+        if (++spins > 100000000ULL) {
+            outb(0x61, saved);
+            return 0;
+        }
+    }
+    uint64_t elapsed = read_tsc() - start;
+    outb(0x61, saved);
+    uint64_t per_ms = elapsed / ms;
+    /* Plage plausible : 100 MHz à 100 GHz. */
+    if (per_ms < 100000ULL || per_ms > 100000000ULL) return 0;
+    return per_ms;
+}
+
 /* ===========================================
  * Handler d'interruption Timer (IRQ 0)
  * =========================================== */
@@ -101,8 +159,12 @@ uint64_t timer_handler_preempt(void *frame)
 {
     g_timer_ticks++;
 
-    /* Envoyer EOI au PIC (Important: avant le scheduler!) */
-    outb(0x20, 0x20);
+    /* Envoyer EOI au LAPIC ou au PIC (Important: avant le scheduler!) */
+    if (apic_is_active()) {
+        apic_eoi();
+    } else {
+        outb(0x20, 0x20);
+    }
 
     /* Ne pas appeler le scheduler tant que le multitasking n'est pas prêt */
     if (!g_timer_scheduling_enabled) {
@@ -162,15 +224,43 @@ void timer_init(uint32_t frequency)
     rtc_read_datetime(&boot_time);
     g_boot_timestamp = datetime_to_unix(&boot_time);
     KLOG_INFO_DEC("TIMER", "PIT Frequency: ", frequency);
+
+    if (tsc_is_constant()) {
+        uint64_t per_ms = calibrate_tsc_per_ms();
+        if (per_ms) {
+            g_tsc_base = read_tsc();
+            g_tsc_per_ms = per_ms;
+            KLOG_INFO_DEC("TIMER", "TSC clock (kHz): ", (uint32_t)per_ms);
+        } else {
+            KLOG_WARN("TIMER", "TSC calibration failed, using timer IRQ count");
+        }
+    } else {
+        KLOG_INFO("TIMER", "TSC not constant, using timer IRQ count");
+    }
 }
 
-uint64_t timer_get_ticks(void)
+uint64_t timer_get_irq_count(void)
 {
     return g_timer_ticks;
 }
 
+uint64_t timer_get_ticks(void)
+{
+    if (!g_tsc_per_ms) return g_timer_ticks;
+    uint64_t now = (read_tsc() - g_tsc_base) / g_tsc_per_ms;
+    /* Monotone entre CPU malgré un léger décalage des TSC. */
+    uint64_t last = __atomic_load_n(&g_clock_last_ms, __ATOMIC_RELAXED);
+    while (now > last) {
+        if (__atomic_compare_exchange_n(&g_clock_last_ms, &last, now, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return now;
+    }
+    return last;
+}
+
 uint64_t timer_get_uptime_ms(void)
 {
+    if (g_tsc_per_ms) return timer_get_ticks();
     /* Éviter la division 64 bits en utilisant la fréquence connue */
     /* Si freq = 1000 Hz, alors ticks = ms directement */
     if (g_timer_frequency == 0) {
@@ -186,22 +276,14 @@ uint64_t timer_get_uptime_ms(void)
 
 uint32_t timer_get_uptime_seconds(void)
 {
-    /* Utiliser seulement les 32 bits bas pour éviter __udivdi3 */
-    if (g_timer_frequency == 0) {
-        return 0;  /* Sécurité contre division par zéro */
-    }
-    uint32_t ticks_low = (uint32_t)g_timer_ticks;
-    return ticks_low / g_timer_frequency;
+    return (uint32_t)(timer_get_uptime_ms() / 1000);
 }
 
 void timer_sleep_ms(uint32_t ms)
 {
-    if (g_timer_frequency == 0) {
-        return;  /* Sécurité contre division par zéro */
-    }
-    uint64_t target = g_timer_ticks + (ms * g_timer_frequency) / 1000;
-    
-    while (g_timer_ticks < target) {
+    uint64_t target = timer_get_uptime_ms() + ms;
+
+    while (timer_get_uptime_ms() < target) {
         /* Halt jusqu'à la prochaine interruption pour économiser le CPU */
         asm volatile("sti; hlt");
     }
@@ -209,9 +291,9 @@ void timer_sleep_ms(uint32_t ms)
 
 void timer_sleep_ticks(uint64_t ticks)
 {
-    uint64_t target = g_timer_ticks + ticks;
-    
-    while (g_timer_ticks < target) {
+    uint64_t target = timer_get_ticks() + ticks;
+
+    while (timer_get_ticks() < target) {
         asm volatile("sti; hlt");
     }
 }

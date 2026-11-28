@@ -1,0 +1,174 @@
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2723,9 +2723,13 @@
+     defines += [ "CAST_TRACING_AGENT=1" ]
+   }
+ 
+-  if (is_fuchsia) {
+-    sources += [
+-      "accessibility/accessibility_tree_formatter_fuchsia.cc",
++  if (is_alos) {
++    sources += [ "speech/tts_fuchsia.cc" ]
++  }
++
++  if (is_fuchsia) {
++    sources += [
++      "accessibility/accessibility_tree_formatter_fuchsia.cc",
+       "accessibility/accessibility_tree_formatter_fuchsia.h",
+       "child_process_launcher_helper_fuchsia.cc",
+       "font_access/font_enumeration_data_source_fuchsia.cc",
+diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -510,8 +510,9 @@
+   return true;  // getDisplayMedia() and killswitches did not trigger.
+ }
+ 
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+-MediaStreamManager::CapturedSurfaceControllerFactoryCallback
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && \
++    !BUILDFLAG(IS_ALOS)
++MediaStreamManager::CapturedSurfaceControllerFactoryCallback
+ MakeDefaultCapturedSurfaceControllerFactory() {
+   return base::BindRepeating(
+       [](GlobalRenderFrameHostId capturer_rfh_id,
+@@ -1575,8 +1576,9 @@
+     media::AudioSystem* audio_system,
+     std::unique_ptr<VideoCaptureProvider> video_capture_provider)
+     :
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+-      captured_surface_controller_factory_(
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && \
++    !BUILDFLAG(IS_ALOS)
++      captured_surface_controller_factory_(
+           MakeDefaultCapturedSurfaceControllerFactory()),
+ #endif
+       audio_system_(audio_system) {
+@@ -3089,8 +3091,9 @@
+     return;
+   }
+ 
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+-  CHECK(!request->captured_surface_controller());
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && \
++    !BUILDFLAG(IS_ALOS)
++  CHECK(!request->captured_surface_controller());
+   const WebContentsMediaCaptureId captured_tab_id = request->GetCapturedTabId();
+   if (!captured_tab_id.is_null()) {
+     request->SetCapturedSurfaceController(
+diff --git a/third_party/tflite/BUILD.gn b/third_party/tflite/BUILD.gn
+--- a/third_party/tflite/BUILD.gn
++++ b/third_party/tflite/BUILD.gn
+@@ -1386,12 +1386,14 @@
+   ]
+ 
+   configs_to_remove = [ "//build/config/compiler:chromium_code" ]
+-  configs_to_add = [
+-    "//build/config/compiler:no_chromium_code",
+-    "//build/config/compiler:rtti",
+-    "//third_party/eigen3:eigen_includes",
+-    ":tflite_flags",
+-  ]
++  configs_to_add = [
++    "//build/config/compiler:no_chromium_code",
++    "//third_party/eigen3:eigen_includes",
++    ":tflite_flags",
++  ]
++  if (!is_alos) {
++    configs_to_add += [ "//build/config/compiler:rtti" ]
++  }
+ 
+   if (is_apple) {
+     # Do not compile with ARC because TFLite code is not compatible with
+diff --git a/third_party/tflite_support/BUILD.gn b/third_party/tflite_support/BUILD.gn
+--- a/third_party/tflite_support/BUILD.gn
++++ b/third_party/tflite_support/BUILD.gn
+@@ -157,18 +157,15 @@
+     "//third_party/re2",
+   ]
+ 
+-  configs -= [
+-    "//build/config/compiler:chromium_code",
+-    "//build/config/compiler:no_rtti",
+-  ]
+-
+-  configs += [
+-    "//build/config/compiler:no_chromium_code",
+-    "//build/config/compiler:rtti",
+-
+-    # Must be after no_chromium_code for warning flags to be ordered correctly.
+-    ":tflite_support_flags",
+-  ]
++  configs -= [ "//build/config/compiler:chromium_code" ]
++  configs += [ "//build/config/compiler:no_chromium_code" ]
++  if (!is_alos) {
++    configs -= [ "//build/config/compiler:no_rtti" ]
++    configs += [ "//build/config/compiler:rtti" ]
++  }
++
++  # Must be after no_chromium_code for warning flags to be ordered correctly.
++  configs += [ ":tflite_support_flags" ]
+ 
+   public_configs = [ ":tflite_support_config" ]
+ }
+diff --git a/content/shell/renderer/shell_content_renderer_client.cc b/content/shell/renderer/shell_content_renderer_client.cc
+--- a/content/shell/renderer/shell_content_renderer_client.cc
++++ b/content/shell/renderer/shell_content_renderer_client.cc
+@@ -343,12 +343,14 @@
+ }
+ 
+ void ShellContentRendererClient::DidInitializeWorkerContextOnWorkerThread(
+-    v8::Local<v8::Context> context) {
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          switches::kExposeInternalsForTesting)) {
+-    blink::WebTestingSupport::InjectInternalsObject(context);
+-  }
+-}
++    v8::Local<v8::Context> context) {
++#if !BUILDFLAG(IS_ALOS)
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kExposeInternalsForTesting)) {
++    blink::WebTestingSupport::InjectInternalsObject(context);
++  }
++#endif
++}
+ 
+ std::unique_ptr<blink::URLLoaderThrottleProvider>
+ ShellContentRendererClient::CreateURLLoaderThrottleProvider(
+diff --git a/content/shell/renderer/shell_render_frame_observer.cc b/content/shell/renderer/shell_render_frame_observer.cc
+--- a/content/shell/renderer/shell_render_frame_observer.cc
++++ b/content/shell/renderer/shell_render_frame_observer.cc
+@@ -4,7 +4,8 @@
+ 
+ #include "content/shell/renderer/shell_render_frame_observer.h"
+ 
+-#include "base/command_line.h"
++#include "base/command_line.h"
++#include "build/build_config.h"
+ #include "content/public/renderer/render_frame.h"
+ #include "content/public/renderer/render_frame_observer.h"
+ #include "content/shell/common/render_frame_test_helper.mojom.h"
+@@ -23,13 +24,15 @@
+   delete this;
+ }
+ 
+-void ShellRenderFrameObserver::DidClearWindowObject() {
+-  auto& cmd = *base::CommandLine::ForCurrentProcess();
+-  if (cmd.HasSwitch(switches::kExposeInternalsForTesting)) {
+-    blink::WebTestingSupport::InjectInternalsObject(
+-        render_frame()->GetWebFrame());
+-  }
+-}
++void ShellRenderFrameObserver::DidClearWindowObject() {
++#if !BUILDFLAG(IS_ALOS)
++  auto& cmd = *base::CommandLine::ForCurrentProcess();
++  if (cmd.HasSwitch(switches::kExposeInternalsForTesting)) {
++    blink::WebTestingSupport::InjectInternalsObject(
++        render_frame()->GetWebFrame());
++  }
++#endif
++}
+ 
+ void ShellRenderFrameObserver::OnInterfaceRequestForFrame(
+     const std::string& interface_name,

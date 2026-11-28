@@ -1,5 +1,6 @@
 /* src/userland/desktop/wm.c - Politique de fenetrage du desktop */
 #include "desktop.h"
+#include <stdio.h>
 #include <string.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
@@ -29,6 +30,7 @@ gui_rect_t desktop_client_rect(const desktop_window_t *window) {
 }
 
 void desktop_mark_dirty(void) { g_desktop.dirty = true; }
+void desktop_mark_cursor_dirty(void) { g_desktop.cursor_dirty = true; }
 
 static int send_wire(desktop_client_t *client, gui_wire_message_t *wire) {
   if (client == NULL || !client->used) return -1;
@@ -42,9 +44,9 @@ static int send_wire(desktop_client_t *client, gui_wire_message_t *wire) {
   return ipc_send(client->fd, &message);
 }
 
-int desktop_send_event(desktop_window_t *window, gui_event_type_t type,
-                       int32_t x, int32_t y, uint32_t key,
-                       uint32_t scancode, uint32_t buttons) {
+static int send_event(desktop_window_t *window, gui_event_type_t type,
+                      int32_t x, int32_t y, uint32_t key,
+                      uint32_t scancode, uint32_t buttons, int32_t scroll_y) {
   if (window == NULL || !window->used) return -1;
   gui_wire_message_t wire;
   memset(&wire, 0, sizeof(wire));
@@ -59,8 +61,16 @@ int desktop_send_event(desktop_window_t *window, gui_event_type_t type,
   wire.body.event.key = key;
   wire.body.event.scancode = scancode;
   wire.body.event.buttons = buttons;
+  wire.body.event.modifiers = g_desktop.key_modifiers;
   wire.body.event.focused = window->focused ? 1U : 0U;
+  wire.body.event.scroll_y = scroll_y;
   return send_wire(window->client, &wire);
+}
+
+int desktop_send_event(desktop_window_t *window, gui_event_type_t type,
+                       int32_t x, int32_t y, uint32_t key,
+                       uint32_t scancode, uint32_t buttons) {
+  return send_event(window, type, x, y, key, scancode, buttons, 0);
 }
 
 desktop_window_t *desktop_find_window(desktop_client_t *client,
@@ -90,9 +100,9 @@ void desktop_focus_window(desktop_window_t *window) {
   if (window == NULL || !window->used) return;
   if (window->minimized) window->minimized = false;
 
-  if (g_desktop.active != window) {
+  if (g_desktop.active != window || !window->focused) {
     desktop_window_t *old = g_desktop.active;
-    if (old != NULL && old->used) {
+    if (old != NULL && old != window && old->used) {
       old->focused = false;
       (void)desktop_send_event(old, GUI_EVENT_FOCUS, 0, 0, 0, 0, 0);
     }
@@ -128,7 +138,16 @@ desktop_window_t *desktop_create_window(desktop_client_t *client,
   }
 
   desktop_window_t *window = NULL;
+  bool replaced_pending = false;
   for (int i = 0; i < DESKTOP_MAX_WINDOWS; i++) {
+    if (g_desktop.windows[i].used && g_desktop.windows[i].client == NULL &&
+        g_desktop.windows[i].owner_pid > 0) {
+      window = &g_desktop.windows[i];
+      replaced_pending = true;
+      break;
+    }
+  }
+  for (int i = 0; window == NULL && i < DESKTOP_MAX_WINDOWS; i++) {
     if (!g_desktop.windows[i].used) {
       window = &g_desktop.windows[i];
       break;
@@ -138,11 +157,15 @@ desktop_window_t *desktop_create_window(desktop_client_t *client,
     return NULL;
   }
 
+  if (replaced_pending && g_desktop.active == window) {
+    g_desktop.active = NULL;
+  }
   memset(window, 0, sizeof(*window));
   window->used = true;
   window->id = g_desktop.next_window_id++;
   if (g_desktop.next_window_id == 0) g_desktop.next_window_id = 1;
   window->client = client;
+  window->owner_pid = 0;
   window->flags = message->body.create.flags;
   strncpy(window->title, message->body.create.title, GUI_TITLE_MAX);
   window->title[GUI_TITLE_MAX] = '\0';
@@ -171,8 +194,44 @@ desktop_window_t *desktop_create_window(desktop_client_t *client,
   }
   window->restore_bounds = window->bounds;
   window->state = WINDOW_NORMAL;
+  if (!replaced_pending) g_desktop.z_order[g_desktop.z_count++] = window;
+  desktop_focus_window(window);
+  return window;
+}
+
+desktop_window_t *desktop_create_pending_window(const char *title, pid_t pid) {
+  if (!title || pid <= 0 || g_desktop.z_count >= DESKTOP_MAX_WINDOWS)
+    return NULL;
+  desktop_window_t *window = NULL;
+  for (int i = 0; i < DESKTOP_MAX_WINDOWS; i++) {
+    if (!g_desktop.windows[i].used) {
+      window = &g_desktop.windows[i];
+      break;
+    }
+  }
+  if (!window) return NULL;
+
+  memset(window, 0, sizeof(*window));
+  window->used = true;
+  window->id = g_desktop.next_window_id++;
+  if (g_desktop.next_window_id == 0) g_desktop.next_window_id = 1;
+  window->owner_pid = pid;
+  window->flags = GUI_WINDOW_MINIMIZABLE | GUI_WINDOW_MAXIMIZABLE |
+                  GUI_WINDOW_RESIZABLE;
+  snprintf(window->title, sizeof(window->title), "%s - lancement...", title);
+  uint32_t width = g_desktop.framebuffer.width > 900
+                       ? 820
+                       : g_desktop.framebuffer.width - 80;
+  uint32_t height = desktop_work_height() > 680
+                        ? 630
+                        : desktop_work_height() - 60;
+  window->bounds =
+      (gui_rect_t){40, 30, width, height};
+  window->restore_bounds = window->bounds;
+  window->state = WINDOW_NORMAL;
   g_desktop.z_order[g_desktop.z_count++] = window;
   desktop_focus_window(window);
+  desktop_mark_dirty();
   return window;
 }
 
@@ -307,14 +366,14 @@ static void handle_mouse_down(int32_t x, int32_t y, uint32_t buttons) {
       desktop_destroy_window(window);
       return;
     }
-    if (x >= right - 40 &&
-        (window->flags & GUI_WINDOW_MAXIMIZABLE) != 0) {
-      maximize_or_restore(window);
+    if (x >= right - 40) {
+      if ((window->flags & GUI_WINDOW_MAXIMIZABLE) != 0)
+        maximize_or_restore(window);
       return;
     }
-    if (x >= right - 60 &&
-        (window->flags & GUI_WINDOW_MINIMIZABLE) != 0) {
-      desktop_minimize_window(window);
+    if (x >= right - 60) {
+      if ((window->flags & GUI_WINDOW_MINIMIZABLE) != 0)
+        desktop_minimize_window(window);
       return;
     }
     if (window->state != WINDOW_NORMAL) {
@@ -401,11 +460,32 @@ static void handle_mouse_up(int32_t x, int32_t y, uint32_t buttons) {
 void desktop_handle_mouse(const input_event_t *event) {
   if (event == NULL) return;
   if (event->type == INPUT_EVENT_MOUSE_MOVE) {
+    int32_t previous_y = g_desktop.mouse_y;
+    int32_t taskbar_y = (int32_t)desktop_work_height();
     g_desktop.mouse_x = event->data.mouse.x;
     g_desktop.mouse_y = event->data.mouse.y;
     handle_mouse_move(g_desktop.mouse_x, g_desktop.mouse_y,
                       g_desktop.mouse_buttons);
-    desktop_mark_dirty();
+    if (g_desktop.dragging || g_desktop.resizing || g_desktop.launcher_open ||
+        previous_y >= taskbar_y || g_desktop.mouse_y >= taskbar_y) {
+      desktop_mark_dirty();
+    } else {
+      desktop_mark_cursor_dirty();
+    }
+    return;
+  }
+  if (event->type == INPUT_EVENT_MOUSE_SCROLL) {
+    int32_t x = event->data.mouse.x;
+    int32_t y = event->data.mouse.y;
+    desktop_window_t *window = window_at(x, y);
+    if (window != NULL && !g_desktop.launcher_open) {
+      gui_rect_t client = desktop_client_rect(window);
+      if (point_in_rect(x, y, client)) {
+        (void)send_event(window, GUI_EVENT_MOUSE_SCROLL, x - client.x,
+                         y - client.y, 0, 0, event->data.mouse.buttons,
+                         event->data.mouse.dy);
+      }
+    }
     return;
   }
   if (event->type != INPUT_EVENT_MOUSE_BUTTON) return;
@@ -419,12 +499,22 @@ void desktop_handle_mouse(const input_event_t *event) {
     handle_mouse_down(g_desktop.mouse_x, g_desktop.mouse_y, current);
   } else if (was_down && !is_down) {
     handle_mouse_up(g_desktop.mouse_x, g_desktop.mouse_y, current);
+  } else if (previous != current && !g_desktop.launcher_open) {
+    desktop_window_t *window = window_at(g_desktop.mouse_x, g_desktop.mouse_y);
+    if (window != NULL) {
+      gui_event_type_t type = (current & ~previous) != 0
+                                  ? GUI_EVENT_MOUSE_DOWN : GUI_EVENT_MOUSE_UP;
+      send_mouse_to_client(window, type, g_desktop.mouse_x, g_desktop.mouse_y,
+                           current);
+    }
   }
 }
 
 void desktop_handle_key(const input_event_t *event) {
+  if (event == NULL) return;
+  g_desktop.key_modifiers = event->data.key.flags;
   desktop_window_t *window = g_desktop.active;
-  if (event == NULL || window == NULL || window->minimized) return;
+  if (window == NULL || window->minimized) return;
   gui_event_type_t type =
       event->type == INPUT_EVENT_KEY_PRESS ? GUI_EVENT_KEY_DOWN
                                            : GUI_EVENT_KEY_UP;

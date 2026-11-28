@@ -2,6 +2,7 @@
 #ifndef SYSCALL_H
 #define SYSCALL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* ========================================
@@ -97,6 +98,10 @@
 #define SYS_GPU_MAP 320   /* display owner : mappe la surface virtio-gpu */
 #define SYS_GPU_FLUSH 321 /* display owner : transfer+flush d'un rectangle */
 #define SYS_GPU_QUERY 322 /* capacites du pilote GPU actif (tout processus) */
+/* CPU et affinite (op, arg) : 0 CPU executant des threads, 1 CPU detectes,
+ * 2 CPU d'entree du thread courant, 3 fixer l'affinite du thread courant,
+ * 4 lire l'affinite, 5 ticks occupes du CPU arg, 6 delegations du CPU arg */
+#define SYS_SCHED_CPU 340
 #define SYS_GETCWD 183 /* Obtenir le répertoire courant */
 #define SYS_CREATE 85  /* Créer un fichier */
 
@@ -299,6 +304,8 @@ typedef struct {
  */
 void syscall_init(void);
 
+struct interrupt_frame;
+
 /**
  * Dispatcher principal des syscalls.
  * Appelé depuis syscall_handler_asm.
@@ -306,6 +313,13 @@ void syscall_init(void);
  * @param regs  Pointeur vers les registres sauvegardés
  */
 void syscall_dispatcher(syscall_regs_t *regs);
+
+/**
+ * Chemin rapide AP-direct : exécute directement sur un AP les syscalls
+ * non-bloquants et sûrs en SMP. Retourne true si le syscall a été traité
+ * (frame->rax rempli), false pour déléguer au BSP.
+ */
+bool syscall_try_ap_fast(struct interrupt_frame *frame);
 
 /**
  * Configure et lit le répertoire de travail courant pour les syscalls.

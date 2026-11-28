@@ -23,8 +23,7 @@ class AlosWindow : public PlatformWindow {
  public:
   static std::unique_ptr<AlosWindow> Create(PlatformWindowDelegate* delegate,
                                             AlosWindowManager* manager,
-                                            const gfx::Rect& bounds,
-                                            const std::u16string& title);
+                                            const gfx::Rect& bounds);
 
   AlosWindow(const AlosWindow&) = delete;
   AlosWindow& operator=(const AlosWindow&) = delete;

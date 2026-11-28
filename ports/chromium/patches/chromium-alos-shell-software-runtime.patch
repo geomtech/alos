@@ -1,0 +1,280 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -323,14 +323,12 @@
+     "//cc/base",
+     "//components/cdm/renderer",
+     "//components/custom_handlers",
+-    "//components/custom_handlers:test_support",
+     "//components/embedder_support",
+     "//components/embedder_support:user_agent",
+     "//components/input",
+     "//components/keyed_service/content",
+     "//components/metrics",
+     "//components/metrics:net",
+-    "//components/metrics:test_support",
+     "//components/network_hints/browser",
+     "//components/network_hints/renderer",
+     "//components/network_session_configurator/common",
+@@ -339,7 +337,6 @@
+     "//components/performance_manager",
+     "//components/permissions",
+     "//components/prefs",
+-    "//components/services/storage/test_api",
+     "//components/url_formatter",
+     "//components/variations",
+     "//components/variations/service",
+@@ -348,14 +345,12 @@
+     "//content/common:main_frame_counter",
+     "//content/public/common",
+     "//content/test:content_test_mojo_bindings",
+-    "//content/test:test_support",
+     "//device/bluetooth",
+     "//media",
+     "//media/mojo:buildflags",
+     "//media/mojo/services",
+     "//net",
+     "//net:net_resources",
+-    "//services/device/public/cpp:test_support",
+     "//services/network/public/cpp",
+     "//services/test/echo:lib",
+     "//services/test/echo/public/mojom",
+@@ -375,6 +370,25 @@
+     "//v8",
+   ]
+ 
++  if (is_alos) {
++    # Compile the shell runtime helpers without their full test suites.
++    sources += [
++      "//components/custom_handlers/simple_protocol_handler_registry_factory.cc",
++      "//components/custom_handlers/test_protocol_handler_registry_delegate.cc",
++      "//components/metrics/test/test_enabled_state_provider.cc",
++      "//content/test/mock_background_sync_controller.cc",
++      "//content/test/mock_reduce_accept_language_controller_delegate.cc",
++    ]
++  } else {
++    deps += [
++      "//components/custom_handlers:test_support",
++      "//components/metrics:test_support",
++      "//components/services/storage/test_api",
++      "//content/test:test_support",
++      "//services/device/public/cpp:test_support",
++    ]
++  }
++
+   if (is_fuchsia) {
+     sources += [
+       "browser/fuchsia_view_presenter.cc",
+@@ -446,10 +460,17 @@
+   if (use_aura) {
+     deps += [
+       "//ui/aura",
+-      "//ui/aura:test_support",
+       "//ui/events",
+       "//ui/wm",
+     ]
++    if (is_alos) {
++      sources += [
++        "//ui/aura/test/test_focus_client.cc",
++        "//ui/aura/test/test_window_parenting_client.cc",
++      ]
++    } else {
++      deps += [ "//ui/aura:test_support" ]
++    }
+ 
+     if (shell_use_toolkit_views) {
+       sources += [
+diff --git a/content/shell/utility/shell_content_utility_client.cc b/content/shell/utility/shell_content_utility_client.cc
+--- a/content/shell/utility/shell_content_utility_client.cc
++++ b/content/shell/utility/shell_content_utility_client.cc
+@@ -27,7 +27,6 @@
+ #include "base/process/process.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "build/build_config.h"
+-#include "components/services/storage/test_api/test_api.h"
+ #include "content/public/child/child_thread.h"
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/pseudonymization_util.h"
+@@ -43,6 +42,10 @@
+ #include "sandbox/policy/sandbox.h"
+ #include "services/test/echo/echo_service.h"
+ 
++#if !BUILDFLAG(IS_ALOS)
++#include "components/services/storage/test_api/test_api.h"
++#endif
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #include "content/test/sandbox_status_service.h"
+ #endif
+@@ -175,6 +178,7 @@
+ }  // namespace
+ 
+ ShellContentUtilityClient::ShellContentUtilityClient(bool is_browsertest) {
++#if !BUILDFLAG(IS_ALOS)
+   if (is_browsertest &&
+       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+           switches::kProcessType) == switches::kUtilityProcess) {
+@@ -183,6 +187,7 @@
+     storage::InjectTestApiImplementation();
+     register_sandbox_status_helper_ = true;
+   }
++#endif
+ }
+ 
+ ShellContentUtilityClient::~ShellContentUtilityClient() = default;
+diff --git a/content/shell/utility/shell_content_utility_client.h b/content/shell/utility/shell_content_utility_client.h
+--- a/content/shell/utility/shell_content_utility_client.h
++++ b/content/shell/utility/shell_content_utility_client.h
+@@ -5,9 +5,13 @@
+ #ifndef CONTENT_SHELL_UTILITY_SHELL_CONTENT_UTILITY_CLIENT_H_
+ #define CONTENT_SHELL_UTILITY_SHELL_CONTENT_UTILITY_CLIENT_H_
+ 
++#include "build/build_config.h"
++#include "content/public/utility/content_utility_client.h"
++
++#if !BUILDFLAG(IS_ALOS)
+ #include "content/public/test/audio_service_test_helper.h"
+ #include "content/public/test/network_service_test_helper.h"
+-#include "content/public/utility/content_utility_client.h"
++#endif
+ 
+ namespace content {
+ 
+@@ -25,10 +29,12 @@
+   void ExposeInterfacesToBrowser(mojo::BinderMap* binders) override;
+   void RegisterIOThreadServices(mojo::ServiceFactory& services) override;
+ 
++#if !BUILDFLAG(IS_ALOS)
+  private:
+   std::unique_ptr<NetworkServiceTestHelper> network_service_test_helper_;
+   std::unique_ptr<AudioServiceTestHelper> audio_service_test_helper_;
+   bool register_sandbox_status_helper_ = false;
++#endif
+ };
+ 
+ }  // namespace content
+diff --git a/content/utility/BUILD.gn b/content/utility/BUILD.gn
+--- a/content/utility/BUILD.gn
++++ b/content/utility/BUILD.gn
+@@ -52,7 +52,6 @@
+     "//content/public/common:common_sources",
+     "//content/public/common:content_descriptor_keys",
+     "//content/services/auction_worklet",
+-    "//content/utility/on_device_model:on_device_model_sandbox_init",
+     "//device/vr/buildflags",
+     "//media:media_buildflags",
+     "//mojo/public/cpp/bindings",
+@@ -64,9 +63,6 @@
+     "//services/data_decoder:lib",
+     "//services/data_decoder/public/cpp",
+     "//services/network:network_service",
+-    "//services/on_device_model:on_device_model_service",
+-    "//services/on_device_model/public/cpp",
+-    "//services/on_device_model/public/mojom",
+     "//services/screen_ai/buildflags",
+     "//services/service_manager/public/cpp",
+     "//services/service_manager/public/mojom",
+@@ -80,6 +76,15 @@
+     "//third_party/blink/public:blink_headers",
+     "//url",
+   ]
++
++  if (!is_alos) {
++    deps += [
++      "//content/utility/on_device_model:on_device_model_sandbox_init",
++      "//services/on_device_model:on_device_model_service",
++      "//services/on_device_model/public/cpp",
++      "//services/on_device_model/public/mojom",
++    ]
++  }
+ 
+   if (enable_video_effects) {
+     deps += [ "//services/video_effects:service" ]
+diff --git a/content/utility/services.cc b/content/utility/services.cc
+--- a/content/utility/services.cc
++++ b/content/utility/services.cc
+@@ -31,8 +31,10 @@
+ #include "services/audio/service_factory.h"
+ #include "services/data_decoder/data_decoder_service.h"
+ #include "services/network/network_service.h"
++#if !BUILDFLAG(IS_ALOS)
+ #include "services/on_device_model/on_device_model_service.h"
+ #include "services/on_device_model/public/mojom/on_device_model_service.mojom.h"
++#endif
+ #include "services/tracing/public/mojom/tracing_service.mojom.h"
+ #include "services/tracing/tracing_service.h"
+ #include "services/video_capture/public/mojom/video_capture_service.mojom.h"
+@@ -354,11 +356,13 @@
+ }
+ #endif
+ 
++#if !BUILDFLAG(IS_ALOS)
+ auto RunOnDeviceModel(
+     mojo::PendingReceiver<on_device_model::mojom::OnDeviceModelService>
+         receiver) {
+   return on_device_model::OnDeviceModelService::Create(std::move(receiver));
+ }
++#endif
+ 
+ #if BUILDFLAG(ENABLE_VR) && !BUILDFLAG(IS_ANDROID)
+ auto RunXrDeviceService(
+@@ -428,9 +432,11 @@
+   services.Add(RunVideoEffects);
+ #endif
+ 
++#if !BUILDFLAG(IS_ALOS)
+   if (optimization_guide::features::CanLaunchOnDeviceModelService()) {
+     services.Add(RunOnDeviceModel);
+   }
++#endif
+ 
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING) && (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX))
+   services.Add(RunShapeDetectionService);
+diff --git a/content/utility/utility_main.cc b/content/utility/utility_main.cc
+--- a/content/utility/utility_main.cc
++++ b/content/utility/utility_main.cc
+@@ -29,15 +29,18 @@
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/main_function_params.h"
+ #include "content/public/utility/content_utility_client.h"
+-#include "content/utility/on_device_model/on_device_model_sandbox_init.h"
+ #include "content/utility/utility_thread_impl.h"
+ #include "printing/buildflags/buildflags.h"
+ #include "sandbox/policy/mojom/sandbox.mojom.h"
+ #include "sandbox/policy/sandbox.h"
+ #include "sandbox/policy/sandbox_type.h"
+-#include "services/on_device_model/public/mojom/on_device_model_service.mojom.h"
+ #include "services/tracing/public/cpp/trace_startup.h"
+ #include "services/video_effects/public/cpp/buildflags.h"
++
++#if !BUILDFLAG(IS_ALOS)
++#include "content/utility/on_device_model/on_device_model_sandbox_init.h"
++#include "services/on_device_model/public/mojom/on_device_model_service.mojom.h"
++#endif
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ #include "base/file_descriptor_store.h"
+@@ -280,9 +283,11 @@
+     }
+   }
+ 
++#if !BUILDFLAG(IS_ALOS)
+   if (utility_sub_type == on_device_model::mojom::OnDeviceModelService::Name_) {
+     CHECK(on_device_model::PreSandboxInit());
+   }
++#endif
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+ 
+@@ -505,9 +510,11 @@
+ 
+   run_loop.Run();
+ 
++#if !BUILDFLAG(IS_ALOS)
+   if (utility_sub_type == on_device_model::mojom::OnDeviceModelService::Name_) {
+     CHECK(on_device_model::Shutdown());
+   }
++#endif
+ 
+ #if defined(LEAK_SANITIZER)
+   // Invoke LeakSanitizer before shutting down the utility thread, to avoid

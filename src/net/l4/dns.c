@@ -4,23 +4,36 @@
 #include "../core/netdev.h"
 #include "../utils.h"
 #include "../../kernel/klog.h"
-#include "../../kernel/sync.h"
 #include "../../kernel/thread.h"
+#include "../../kernel/timer.h"
 #include "../../include/errno.h"
-#include "../../mm/kheap.h"
 
 /* ========================================
  * Variables globales
  * ======================================== */
 
-static uint32_t g_dns_server = 0;
 static uint8_t g_dns_server_bytes[4] = {0};
 static bool g_dns_initialized = false;
 static uint16_t g_dns_transaction_id = 0x1234;
-static dns_pending_query_t g_pending_query = {0};
-static mutex_t g_dns_query_lock = MUTEX_INIT;
-static wait_queue_t g_dns_waiters;
-static uint8_t g_dns_last_rcode = DNS_RCODE_OK;
+
+#define DNS_MAX_TRANSACTIONS 16
+#define DNS_RETRY_INITIAL_MS 250
+
+/* Sur le BSP, IRQ masquées pendant l'accès à la table et au cache. Chaque
+ * appelant garde une référence pendant que sa pile noyau attend. */
+typedef struct {
+    dns_pending_query_t query;
+    wait_queue_t waiters;
+    unsigned users;
+    uint64_t sent_at;
+    uint64_t retry_at;
+    uint8_t rcode;
+    bool retried;
+} dns_transaction_t;
+
+static dns_transaction_t g_legacy;
+static dns_transaction_t g_transactions[DNS_MAX_TRANSACTIONS];
+static uint32_t g_dns_rtt_ms;
 
 /* Cache DNS */
 static dns_cache_entry_t g_dns_cache[DNS_CACHE_SIZE];
@@ -61,8 +74,11 @@ static int str_len(const char* s)
 static bool str_equal(const char* a, const char* b)
 {
     while (*a && *b) {
-        if (*a != *b) return false;
-        a++; b++;
+        unsigned char x = (unsigned char)*a++;
+        unsigned char y = (unsigned char)*b++;
+        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return false;
     }
     return *a == *b;
 }
@@ -92,16 +108,44 @@ static int dns_validate_hostname(const char* hostname)
 
 static bool dns_query_finished(void* context)
 {
-    (void)context;
+    const dns_transaction_t* tx = context;
     thread_t* thread = thread_current();
-    return g_pending_query.completed || (thread && thread->should_terminate);
+    return tx->query.completed || (thread && thread->should_terminate);
 }
 
-static void dns_complete(bool success)
+static void dns_complete(dns_transaction_t* tx, uint8_t rcode)
 {
-    g_pending_query.completed = true;
-    g_pending_query.success = success;
-    wait_queue_wake_all(&g_dns_waiters);
+    if (tx->users && !tx->retried && rcode == DNS_RCODE_OK) {
+        uint64_t elapsed = timer_get_ticks() - tx->sent_at;
+        uint32_t sample = elapsed > 1000 ? 1000 : (uint32_t)elapsed;
+        if (!sample) sample = 1;
+        g_dns_rtt_ms = g_dns_rtt_ms ? (7 * g_dns_rtt_ms + sample) / 8 : sample;
+    }
+    tx->rcode = rcode;
+    tx->query.success = rcode == DNS_RCODE_OK;
+    tx->query.completed = true;
+    wait_queue_wake_all(&tx->waiters);
+}
+
+static dns_transaction_t* dns_find_transaction(uint16_t id)
+{
+    if (!id) return NULL;
+    if (g_legacy.query.id == id && !g_legacy.query.completed)
+        return &g_legacy;
+    for (unsigned i = 0; i < DNS_MAX_TRANSACTIONS; i++) {
+        dns_transaction_t* tx = &g_transactions[i];
+        if (tx->users && tx->query.id == id && !tx->query.completed)
+            return tx;
+    }
+    return NULL;
+}
+
+static uint16_t dns_next_id(void)
+{
+    do {
+        if (++g_dns_transaction_id == 0) ++g_dns_transaction_id;
+    } while (dns_find_transaction(g_dns_transaction_id));
+    return g_dns_transaction_id;
 }
 
 /* ========================================
@@ -119,36 +163,62 @@ void dns_cache_flush(void)
     KLOG_INFO("DNS", "Cache flushed");
 }
 
-static int dns_cache_find_slot(void)
+static bool dns_cache_live(dns_cache_entry_t* entry, uint64_t now)
 {
-    /* Chercher un slot libre */
+    if (entry->valid && now >= entry->expires_at) entry->valid = false;
+    return entry->valid;
+}
+
+static dns_cache_entry_t* dns_cache_find_slot(const char* hostname,
+                                             const uint8_t* ip, uint8_t type,
+                                             uint64_t now)
+{
+    dns_cache_entry_t* replacement = &g_dns_cache[0];
     for (int i = 0; i < DNS_CACHE_SIZE; i++) {
-        if (!g_dns_cache[i].valid) return i;
+        dns_cache_entry_t* entry = &g_dns_cache[i];
+        if (dns_cache_live(entry, now)) {
+            if (entry->record_type == type &&
+                (type == DNS_TYPE_A ? str_equal(entry->hostname, hostname)
+                                    : ip_equal(entry->ip, ip)))
+                return entry;
+            if (replacement->valid && entry->expires_at < replacement->expires_at)
+                replacement = entry;
+        } else {
+            replacement = entry;
+        }
     }
-    /* Sinon, écraser le plus ancien (simple: le premier) */
-    return 0;
+    return replacement;
 }
 
 void dns_cache_add(const char* hostname, const uint8_t* ip, uint32_t ttl)
 {
-    int slot = dns_cache_find_slot();
-    dns_cache_entry_t* entry = &g_dns_cache[slot];
+    uint64_t now = timer_get_ticks();
+    dns_cache_entry_t* entry = dns_cache_find_slot(hostname, ip, DNS_TYPE_A, now);
+    if (!ttl) {
+        if (entry->valid && entry->record_type == DNS_TYPE_A &&
+            str_equal(entry->hostname, hostname)) entry->valid = false;
+        return;
+    }
     
     str_copy(entry->hostname, hostname, sizeof(entry->hostname));
     entry->ip[0] = ip[0];
     entry->ip[1] = ip[1];
     entry->ip[2] = ip[2];
     entry->ip[3] = ip[3];
-    entry->ttl = ttl > 0 ? ttl : DNS_CACHE_DEFAULT_TTL;
-    entry->timestamp = 0;  /* TODO: utiliser un vrai timer */
+    entry->expires_at = now + (uint64_t)ttl * 1000;
     entry->record_type = DNS_TYPE_A;
     entry->valid = true;
 }
 
 void dns_cache_add_ptr(const uint8_t* ip, const char* hostname, uint32_t ttl)
 {
-    int slot = dns_cache_find_slot();
-    dns_cache_entry_t* entry = &g_dns_cache[slot];
+    uint64_t now = timer_get_ticks();
+    dns_cache_entry_t* entry = dns_cache_find_slot(hostname, ip, DNS_TYPE_PTR, now);
+    if (!ttl) {
+        if (entry->valid && entry->record_type == DNS_TYPE_PTR &&
+            ip_equal(entry->ip, ip)) entry->valid = false;
+        return;
+    }
     
     /* Pour PTR, on stocke l'IP dans le champ ip et le nom dans hostname */
     entry->ip[0] = ip[0];
@@ -156,17 +226,17 @@ void dns_cache_add_ptr(const uint8_t* ip, const char* hostname, uint32_t ttl)
     entry->ip[2] = ip[2];
     entry->ip[3] = ip[3];
     str_copy(entry->hostname, hostname, sizeof(entry->hostname));
-    entry->ttl = ttl > 0 ? ttl : DNS_CACHE_DEFAULT_TTL;
-    entry->timestamp = 0;
+    entry->expires_at = now + (uint64_t)ttl * 1000;
     entry->record_type = DNS_TYPE_PTR;
     entry->valid = true;
 }
 
 bool dns_cache_lookup(const char* hostname, uint8_t* out_ip)
 {
+    uint64_t now = timer_get_ticks();
     for (int i = 0; i < DNS_CACHE_SIZE; i++) {
         dns_cache_entry_t* entry = &g_dns_cache[i];
-        if (entry->valid && entry->record_type == DNS_TYPE_A) {
+        if (dns_cache_live(entry, now) && entry->record_type == DNS_TYPE_A) {
             if (str_equal(entry->hostname, hostname)) {
                 out_ip[0] = entry->ip[0];
                 out_ip[1] = entry->ip[1];
@@ -174,7 +244,7 @@ bool dns_cache_lookup(const char* hostname, uint8_t* out_ip)
                 out_ip[3] = entry->ip[3];
                 g_cache_hits++;
                 
-                KLOG_INFO("DNS", "Cache hit");
+                KLOG_DEBUG("DNS", "Cache hit");
                 return true;
             }
         }
@@ -185,9 +255,10 @@ bool dns_cache_lookup(const char* hostname, uint8_t* out_ip)
 
 bool dns_cache_reverse_lookup(const uint8_t* ip, char* out_name, int max_len)
 {
+    uint64_t now = timer_get_ticks();
     for (int i = 0; i < DNS_CACHE_SIZE; i++) {
         dns_cache_entry_t* entry = &g_dns_cache[i];
-        if (entry->valid && entry->record_type == DNS_TYPE_PTR) {
+        if (dns_cache_live(entry, now) && entry->record_type == DNS_TYPE_PTR) {
             if (ip_equal(entry->ip, ip)) {
                 str_copy(out_name, entry->hostname, max_len);
                 g_cache_hits++;
@@ -201,9 +272,10 @@ bool dns_cache_reverse_lookup(const uint8_t* ip, char* out_name, int max_len)
 
 void dns_cache_stats(void)
 {
+    uint64_t now = timer_get_ticks();
     int count = 0;
     for (int i = 0; i < DNS_CACHE_SIZE; i++) {
-        if (g_dns_cache[i].valid) count++;
+        if (dns_cache_live(&g_dns_cache[i], now)) count++;
     }
     
     KLOG_INFO_DEC("DNS", "Cache entries: ", count);
@@ -217,18 +289,11 @@ void dns_cache_stats(void)
 
 void dns_init(uint32_t dns_server)
 {
-    g_dns_server = dns_server;
     ip_to_bytes(dns_server, g_dns_server_bytes);
     g_dns_initialized = true;
-    
-    g_pending_query.id = 0;
-    g_pending_query.hostname[0] = '\0';
-    g_pending_query.completed = false;
-    g_pending_query.success = false;
-    g_pending_query.has_cname = false;
-    g_dns_last_rcode = DNS_RCODE_OK;
-    mutex_init(&g_dns_query_lock, MUTEX_TYPE_NORMAL);
-    wait_queue_init(&g_dns_waiters);
+    g_dns_rtt_ms = 0;
+    g_legacy.query = (dns_pending_query_t){0};
+    wait_queue_init(&g_legacy.waiters);
     
     /* Initialiser le cache */
     dns_cache_flush();
@@ -269,105 +334,97 @@ static int dns_decode_name(uint8_t* packet, int offset, int max_len,
                            char* out_name, int out_max)
 {
     int pos = 0;
-    int jumped = 0;
-    int orig_offset = offset;
-    int count = 0;
-    
-    while (offset < max_len && count < 256) {
-        uint8_t len = packet[offset];
-        
-        if (len == 0) {
-            if (pos > 0) pos--;  /* Enlever le dernier '.' */
-            out_name[pos] = '\0';
-            return jumped ? jumped : (offset + 1 - orig_offset);
+    int end = 0;
+    for (int labels = 0; offset < max_len && labels < 256; labels++) {
+        int label_offset = offset;
+        uint8_t len = packet[offset++];
+        if (!len) {
+            if (out_name) out_name[pos] = '\0';
+            return end ? end : offset;
         }
-        
-        if ((len & 0xC0) == 0xC0) {
-            /* Compression pointer */
-            if (!jumped) {
-                jumped = offset + 2 - orig_offset;
-            }
-            offset = ((len & 0x3F) << 8) | packet[offset + 1];
-        } else {
-            offset++;
-            for (int i = 0; i < len && pos < out_max - 2; i++) {
-                out_name[pos++] = packet[offset++];
-            }
-            out_name[pos++] = '.';
+        if ((len & 0xc0) == 0xc0) {
+            if (offset >= max_len) return -1;
+            int target = ((len & 0x3f) << 8) | packet[offset++];
+            if (target >= label_offset) return -1;
+            if (!end) end = offset;
+            offset = target;
+            continue;
         }
-        count++;
+        if (len > 63 || len > max_len - offset) return -1;
+        if (out_name) {
+            if (pos + (pos != 0) + len >= out_max) return -1;
+            if (pos) out_name[pos++] = '.';
+            for (unsigned i = 0; i < len; i++) {
+                char c = (char)packet[offset + i];
+                if (!c || c == '.') return -1;
+                out_name[pos++] = c;
+            }
+        }
+        offset += len;
     }
-    
-    out_name[pos] = '\0';
-    return jumped ? jumped : (offset - orig_offset);
+    return -1;
+}
+
+static void dns_transmit_query(const char* hostname, uint16_t type, uint16_t id)
+{
+    uint8_t buffer[DNS_MAX_PACKET_SIZE];
+    dns_header_t* header = (dns_header_t*)buffer;
+    header->id = htons(id);
+    header->flags = htons(DNS_FLAG_RD);
+    header->qd_count = htons(1);
+    header->an_count = 0;
+    header->ns_count = 0;
+    header->ar_count = 0;
+
+    int offset = DNS_HEADER_SIZE;
+    offset += dns_encode_name(buffer + offset, hostname);
+    buffer[offset++] = type >> 8;
+    buffer[offset++] = type & 0xff;
+    buffer[offset++] = 0;
+    buffer[offset++] = DNS_CLASS_IN;
+
+    udp_send_packet(g_dns_server_bytes, DNS_CLIENT_PORT, DNS_PORT, buffer, offset);
 }
 
 void dns_send_query(const char* hostname)
 {
+    dns_pending_query_t* query = &g_legacy.query;
     if (!g_dns_initialized) {
         KLOG_ERROR("DNS", "Resolver not initialized!");
         return;
     }
     if (dns_validate_hostname(hostname)) {
-        g_dns_last_rcode = DNS_RCODE_FORMAT;
-        dns_complete(false);
+        dns_complete(&g_legacy, DNS_RCODE_FORMAT);
         return;
     }
     
     /* Vérifier le cache d'abord */
     uint8_t cached_ip[4];
     if (dns_cache_lookup(hostname, cached_ip)) {
-        g_pending_query.resolved_ip[0] = cached_ip[0];
-        g_pending_query.resolved_ip[1] = cached_ip[1];
-        g_pending_query.resolved_ip[2] = cached_ip[2];
-        g_pending_query.resolved_ip[3] = cached_ip[3];
-        g_pending_query.id = 0;
-        g_pending_query.type = DNS_QUERY_A;
-        str_copy(g_pending_query.hostname, hostname, sizeof(g_pending_query.hostname));
-        g_dns_last_rcode = DNS_RCODE_OK;
-        dns_complete(true);
+        for (int i = 0; i < 4; i++) query->resolved_ip[i] = cached_ip[i];
+        query->id = 0;
+        query->type = DNS_QUERY_A;
+        query->has_cname = false;
+        str_copy(query->hostname, hostname, sizeof(query->hostname));
+        dns_complete(&g_legacy, DNS_RCODE_OK);
         return;
     }
     
-    uint8_t buffer[DNS_MAX_PACKET_SIZE];
-    int offset = 0;
-    
-    g_dns_transaction_id++;
-    
-    dns_header_t* header = (dns_header_t*)buffer;
-    header->id = htons(g_dns_transaction_id);
-    header->flags = htons(DNS_FLAG_RD);
-    header->qd_count = htons(1);
-    header->an_count = 0;
-    header->ns_count = 0;
-    header->ar_count = 0;
-    
-    offset = DNS_HEADER_SIZE;
-    
-    int name_len = dns_encode_name(buffer + offset, hostname);
-    offset += name_len;
-    
-    buffer[offset++] = 0x00;
-    buffer[offset++] = DNS_TYPE_A;
-    buffer[offset++] = 0x00;
-    buffer[offset++] = DNS_CLASS_IN;
-    
-    g_pending_query.id = g_dns_transaction_id;
-    str_copy(g_pending_query.hostname, hostname, sizeof(g_pending_query.hostname));
-    g_pending_query.type = DNS_QUERY_A;
-    g_pending_query.completed = false;
-    g_pending_query.success = false;
-    g_dns_last_rcode = DNS_RCODE_OK;
-    g_pending_query.has_cname = false;
-    g_pending_query.cname[0] = '\0';
+    query->id = dns_next_id();
+    str_copy(query->hostname, hostname, sizeof(query->hostname));
+    query->type = DNS_QUERY_A;
+    query->completed = false;
+    query->success = false;
+    query->has_cname = false;
     
     KLOG_INFO("DNS", "Resolving hostname");
     
-    udp_send_packet(g_dns_server_bytes, 12345, DNS_PORT, buffer, offset);
+    dns_transmit_query(hostname, DNS_TYPE_A, query->id);
 }
 
 void dns_send_reverse_query(const uint8_t* ip)
 {
+    dns_pending_query_t* query = &g_legacy.query;
     if (!g_dns_initialized) {
         KLOG_ERROR("DNS", "Resolver not initialized!");
         return;
@@ -376,11 +433,11 @@ void dns_send_reverse_query(const uint8_t* ip)
     /* Vérifier le cache d'abord */
     char cached_name[64];
     if (dns_cache_reverse_lookup(ip, cached_name, sizeof(cached_name))) {
-        str_copy(g_pending_query.resolved_name, cached_name, sizeof(g_pending_query.resolved_name));
-        g_pending_query.id = 0;
-        g_pending_query.type = DNS_QUERY_PTR;
-        g_dns_last_rcode = DNS_RCODE_OK;
-        dns_complete(true);
+        str_copy(query->resolved_name, cached_name, sizeof(query->resolved_name));
+        query->id = 0;
+        query->type = DNS_QUERY_PTR;
+        query->has_cname = false;
+        dns_complete(&g_legacy, DNS_RCODE_OK);
         return;
     }
     
@@ -412,194 +469,128 @@ void dns_send_reverse_query(const uint8_t* ip)
     }
     ptr_name[pos] = '\0';
     
-    uint8_t buffer[DNS_MAX_PACKET_SIZE];
-    int offset = 0;
-    
-    g_dns_transaction_id++;
-    
-    dns_header_t* header = (dns_header_t*)buffer;
-    header->id = htons(g_dns_transaction_id);
-    header->flags = htons(DNS_FLAG_RD);
-    header->qd_count = htons(1);
-    header->an_count = 0;
-    header->ns_count = 0;
-    header->ar_count = 0;
-    
-    offset = DNS_HEADER_SIZE;
-    
-    int name_len = dns_encode_name(buffer + offset, ptr_name);
-    offset += name_len;
-    
-    buffer[offset++] = 0x00;
-    buffer[offset++] = DNS_TYPE_PTR;
-    buffer[offset++] = 0x00;
-    buffer[offset++] = DNS_CLASS_IN;
-    
-    g_pending_query.id = g_dns_transaction_id;
-    str_copy(g_pending_query.hostname, ptr_name, sizeof(g_pending_query.hostname));
-    g_pending_query.resolved_ip[0] = ip[0];
-    g_pending_query.resolved_ip[1] = ip[1];
-    g_pending_query.resolved_ip[2] = ip[2];
-    g_pending_query.resolved_ip[3] = ip[3];
-    g_pending_query.type = DNS_QUERY_PTR;
-    g_pending_query.completed = false;
-    g_pending_query.success = false;
-    g_dns_last_rcode = DNS_RCODE_OK;
+    query->id = dns_next_id();
+    str_copy(query->hostname, ptr_name, sizeof(query->hostname));
+    for (int i = 0; i < 4; i++) query->resolved_ip[i] = ip[i];
+    query->type = DNS_QUERY_PTR;
+    query->completed = false;
+    query->success = false;
+    query->has_cname = false;
     
     KLOG_INFO("DNS", "Reverse lookup");
     
-    udp_send_packet(g_dns_server_bytes, 12345, DNS_PORT, buffer, offset);
+    dns_transmit_query(ptr_name, DNS_TYPE_PTR, query->id);
 }
 
-static int dns_skip_name(uint8_t* data, int offset, int max_len)
+void dns_handle_packet(const uint8_t source_ip[4], uint8_t* data, int len)
 {
-    int jumped = 0;
-    int count = 0;
-    
-    while (offset < max_len && count < 256) {
-        uint8_t len = data[offset];
-        
-        if (len == 0) {
-            return jumped ? jumped : (offset + 1);
-        }
-        
-        if ((len & 0xC0) == 0xC0) {
-            if (!jumped) {
-                jumped = offset + 2;
-            }
-            offset = ((len & 0x3F) << 8) | data[offset + 1];
-        } else {
-            offset += len + 1;
-        }
-        count++;
-    }
-    
-    return jumped ? jumped : offset;
-}
-
-void dns_handle_packet(uint8_t* data, int len)
-{
-    if (data == NULL || len < DNS_HEADER_SIZE) {
-        KLOG_ERROR("DNS", "Packet too short");
+    if (!g_dns_initialized || !source_ip || !data || len < DNS_HEADER_SIZE ||
+        !ip_equal(source_ip, g_dns_server_bytes))
         return;
-    }
-    
     dns_header_t* header = (dns_header_t*)data;
-    
-    uint16_t id = ntohs(header->id);
     uint16_t flags = ntohs(header->flags);
-    uint16_t qd_count = ntohs(header->qd_count);
-    uint16_t an_count = ntohs(header->an_count);
-    
-    if (!(flags & DNS_FLAG_QR)) {
-        return;
-    }
-    
-    if (id != g_pending_query.id) {
-        KLOG_WARN("DNS", "Transaction ID mismatch");
-        return;
-    }
-    
+    if (!(flags & DNS_FLAG_QR) || (flags & DNS_FLAG_OPCODE) ||
+        ntohs(header->qd_count) != 1) return;
+    dns_transaction_t* tx = dns_find_transaction(ntohs(header->id));
+    if (!tx) return;
+    dns_pending_query_t* query = &tx->query;
+    uint16_t qtype = query->type == DNS_QUERY_PTR ? DNS_TYPE_PTR : DNS_TYPE_A;
+    char name[DNS_MAX_NAME_LEN + 1];
+    int offset = dns_decode_name(data, DNS_HEADER_SIZE, len, name, sizeof(name));
+    if (offset < 0 || len - offset < 4 || !str_equal(name, query->hostname) ||
+        ((data[offset] << 8) | data[offset + 1]) != qtype ||
+        ((data[offset + 2] << 8) | data[offset + 3]) != DNS_CLASS_IN) return;
+    int answers = offset + 4;
+
     uint8_t rcode = flags & DNS_FLAG_RCODE;
-    if (rcode != DNS_RCODE_OK) {
-        KLOG_ERROR_DEC("DNS", "Error RCODE: ", rcode);
-        g_dns_last_rcode = rcode;
-        dns_complete(false);
+    if ((flags & DNS_FLAG_TC) || rcode != DNS_RCODE_OK) {
+        dns_complete(tx, flags & DNS_FLAG_TC ? DNS_RCODE_SERVFAIL : rcode);
         return;
     }
-    
-    KLOG_INFO_DEC("DNS", "Response answers: ", an_count);
-    
-    if (an_count == 0) {
-        g_dns_last_rcode = DNS_RCODE_NXDOMAIN;
-        dns_complete(false);
-        return;
-    }
-    
-    /* Sauter la section Question */
-    int offset = DNS_HEADER_SIZE;
-    for (uint16_t i = 0; i < qd_count && offset < len; i++) {
-        offset = dns_skip_name(data, offset, len);
-        offset += 4;
-    }
-    
-    /* Parser la section Answer */
-    for (uint16_t i = 0; i < an_count && offset < len; i++) {
-        int name_end = dns_skip_name(data, offset, len);
-        offset = name_end;
-        
-        if (offset + 10 > len) break;
-        
-        uint16_t type = (data[offset] << 8) | data[offset + 1];
-        offset += 2;
-        
-        uint16_t class = (data[offset] << 8) | data[offset + 1];
-        offset += 2;
-        
-        uint32_t ttl = (data[offset] << 24) | (data[offset + 1] << 16) |
-                       (data[offset + 2] << 8) | data[offset + 3];
-        offset += 4;
-        
-        uint16_t rdlength = (data[offset] << 8) | data[offset + 1];
-        offset += 2;
-        
-        if (offset + rdlength > len) break;
-        
-        /* Type A - Adresse IPv4 */
-        if (type == DNS_TYPE_A && class == DNS_CLASS_IN && rdlength == 4) {
-            g_pending_query.resolved_ip[0] = data[offset];
-            g_pending_query.resolved_ip[1] = data[offset + 1];
-            g_pending_query.resolved_ip[2] = data[offset + 2];
-            g_pending_query.resolved_ip[3] = data[offset + 3];
-            
-            g_dns_last_rcode = DNS_RCODE_OK;
-            dns_complete(true);
-            
-            /* Ajouter au cache */
-            dns_cache_add(g_pending_query.hostname, g_pending_query.resolved_ip, ttl);
-            
-            KLOG_INFO("DNS", "Hostname resolved");
-            
-            return;
+
+    uint16_t count = ntohs(header->an_count);
+    uint32_t chain_ttl = UINT32_MAX;
+    const char* expected = query->hostname;
+    /* Repartir du début après un CNAME permet de lire les RR dans tout ordre. */
+    for (unsigned depth = 0; depth < 8; depth++) {
+        bool followed_alias = false;
+        offset = answers;
+        for (uint16_t i = 0; i < count; i++) {
+            offset = dns_decode_name(data, offset, len, name, sizeof(name));
+            if (offset < 0 || len - offset < 10) return;
+            uint16_t type = (data[offset] << 8) | data[offset + 1];
+            uint16_t record_class = (data[offset + 2] << 8) | data[offset + 3];
+            uint32_t ttl = ((uint32_t)data[offset + 4] << 24) |
+                           ((uint32_t)data[offset + 5] << 16) |
+                           ((uint32_t)data[offset + 6] << 8) | data[offset + 7];
+            uint16_t length = (data[offset + 8] << 8) | data[offset + 9];
+            offset += 10;
+            if (length > len - offset) return;
+            if (record_class == DNS_CLASS_IN && str_equal(expected, name)) {
+                if (type == DNS_TYPE_CNAME) {
+                    if (dns_decode_name(data, offset, len, query->cname,
+                                        sizeof(query->cname)) != offset + length)
+                        return;
+                    query->has_cname = true;
+                    expected = query->cname;
+                    if (ttl < chain_ttl) chain_ttl = ttl;
+                    followed_alias = true;
+                    break;
+                }
+                if (ttl > chain_ttl) ttl = chain_ttl;
+                if (type == DNS_TYPE_A && qtype == DNS_TYPE_A && length == 4) {
+                    for (unsigned j = 0; j < 4; j++)
+                        query->resolved_ip[j] = data[offset + j];
+                    dns_cache_add(query->hostname, query->resolved_ip, ttl);
+                    dns_complete(tx, DNS_RCODE_OK);
+                    return;
+                }
+                if (type == DNS_TYPE_PTR && qtype == DNS_TYPE_PTR) {
+                    if (dns_decode_name(data, offset, len, query->resolved_name,
+                                        sizeof(query->resolved_name)) != offset + length)
+                        return;
+                    dns_cache_add_ptr(query->resolved_ip, query->resolved_name, ttl);
+                    dns_complete(tx, DNS_RCODE_OK);
+                    return;
+                }
+            }
+            offset += length;
         }
-        
-        /* Type CNAME - Alias */
-        if (type == DNS_TYPE_CNAME && class == DNS_CLASS_IN) {
-            char cname[64];
-            dns_decode_name(data, offset, len, cname, sizeof(cname));
-            str_copy(g_pending_query.cname, cname, sizeof(g_pending_query.cname));
-            g_pending_query.has_cname = true;
-            
-            KLOG_DEBUG("DNS", "CNAME found");
-            
-            /* Continuer pour trouver le A record */
-        }
-        
-        /* Type PTR - Résolution inverse */
-        if (type == DNS_TYPE_PTR && class == DNS_CLASS_IN) {
-            char ptr_name[64];
-            dns_decode_name(data, offset, len, ptr_name, sizeof(ptr_name));
-            str_copy(g_pending_query.resolved_name, ptr_name, sizeof(g_pending_query.resolved_name));
-            
-            g_dns_last_rcode = DNS_RCODE_OK;
-            dns_complete(true);
-            
-            /* Ajouter au cache */
-            dns_cache_add_ptr(g_pending_query.resolved_ip, ptr_name, ttl);
-            
-            KLOG_INFO("DNS", "Reverse lookup resolved");
-            
-            return;
-        }
-        
-        offset += rdlength;
+        if (!followed_alias) break;
     }
-    
-    if (!g_pending_query.success) {
-        KLOG_WARN("DNS", "No matching record found");
-        g_dns_last_rcode = DNS_RCODE_NXDOMAIN;
-        dns_complete(false);
+    dns_complete(tx, DNS_RCODE_NXDOMAIN);
+}
+
+static dns_transaction_t* dns_acquire_query(const char* hostname, uint64_t now)
+{
+    dns_transaction_t* free_slot = NULL;
+    for (unsigned i = 0; i < DNS_MAX_TRANSACTIONS; i++) {
+        dns_transaction_t* tx = &g_transactions[i];
+        if (!tx->users) {
+            if (!free_slot) free_slot = tx;
+        } else if (!tx->query.completed && str_equal(tx->query.hostname, hostname)) {
+            tx->users++;
+            return tx;
+        }
     }
+    if (!free_slot) return NULL;
+    dns_pending_query_t* query = &free_slot->query;
+    query->id = dns_next_id();
+    str_copy(query->hostname, hostname, sizeof(query->hostname));
+    query->type = DNS_QUERY_A;
+    query->completed = false;
+    query->success = false;
+    query->has_cname = false;
+    wait_queue_init(&free_slot->waiters);
+    free_slot->users = 1;
+    free_slot->sent_at = now;
+    uint32_t delay = g_dns_rtt_ms ? 4 * g_dns_rtt_ms : DNS_RETRY_INITIAL_MS;
+    if (delay < 100) delay = 100;
+    if (delay > 1000) delay = 1000;
+    free_slot->retry_at = now + delay;
+    free_slot->retried = false;
+    dns_transmit_query(query->hostname, DNS_TYPE_A, query->id);
+    return free_slot;
 }
 
 int dns_resolve_ipv4(const char* hostname, uint8_t out_ip[4], uint32_t timeout_ms)
@@ -608,58 +599,60 @@ int dns_resolve_ipv4(const char* hostname, uint8_t out_ip[4], uint32_t timeout_m
     int result = dns_validate_hostname(hostname);
     if (result) return result;
     if (!g_dns_initialized) return -ENETDOWN;
-    if (mutex_lock(&g_dns_query_lock)) return -EIO;
-
     thread_t* thread = thread_current();
-    if (thread && thread->should_terminate) {
-        mutex_unlock(&g_dns_query_lock);
-        return -EINTR;
+    if (!thread || thread->should_terminate) return -EINTR;
+    uint64_t irq_flags = spinlock_irqsave(NULL);
+    if (dns_cache_lookup(hostname, out_ip)) {
+        spinlock_irqrestore(NULL, irq_flags);
+        return 0;
     }
-
-    dns_send_query(hostname);
-    if (!g_pending_query.completed) {
-        uint32_t first_wait = timeout_ms && timeout_ms < 250 ? timeout_ms : 250;
-        wait_queue_wait_timeout(&g_dns_waiters, dns_query_finished, NULL, first_wait);
-        if (!g_pending_query.completed && !(thread && thread->should_terminate) &&
-            (!timeout_ms || timeout_ms > first_wait)) {
-            /* Le premier envoi peut uniquement avoir amorce ARP vers le DNS. */
-            dns_send_query(hostname);
-            uint32_t remaining = timeout_ms ? timeout_ms - first_wait : 0;
-            wait_queue_wait_timeout(&g_dns_waiters, dns_query_finished, NULL, remaining);
+    uint64_t now = timer_get_ticks();
+    uint64_t deadline = timeout_ms ? now + timeout_ms : 0;
+    dns_transaction_t* tx = dns_acquire_query(hostname, now);
+    if (!tx) {
+        spinlock_irqrestore(NULL, irq_flags);
+        return -EAGAIN;
+    }
+    while (!dns_query_finished(tx)) {
+        now = timer_get_ticks();
+        if (deadline && now >= deadline) break;
+        if (!tx->retried && now >= tx->retry_at) {
+            tx->retried = true;
+            dns_transmit_query(tx->query.hostname, DNS_TYPE_A, tx->query.id);
+            continue;
         }
+        uint64_t wake_at = deadline;
+        if (!tx->retried && (!wake_at || tx->retry_at < wake_at))
+            wake_at = tx->retry_at;
+        wait_queue_wait_timeout(&tx->waiters, dns_query_finished, tx,
+                                wake_at ? (uint32_t)(wake_at - now) : 0);
     }
 
-    thread = thread_current();
-    if (thread && thread->should_terminate) {
+    if (thread->should_terminate) {
         result = -EINTR;
-    } else if (!g_pending_query.completed) {
-        g_pending_query.id = 0;
+    } else if (!tx->query.completed) {
         result = -ETIMEDOUT;
-    } else if (!g_pending_query.success) {
-        result = g_dns_last_rcode == DNS_RCODE_NXDOMAIN ? -ENOENT : -EIO;
+    } else if (!tx->query.success) {
+        result = tx->rcode == DNS_RCODE_NXDOMAIN ? -ENOENT : -EIO;
     } else {
-        out_ip[0] = g_pending_query.resolved_ip[0];
-        out_ip[1] = g_pending_query.resolved_ip[1];
-        out_ip[2] = g_pending_query.resolved_ip[2];
-        out_ip[3] = g_pending_query.resolved_ip[3];
+        for (unsigned i = 0; i < 4; i++) out_ip[i] = tx->query.resolved_ip[i];
         result = 0;
     }
-    mutex_unlock(&g_dns_query_lock);
+    tx->users--;
+    spinlock_irqrestore(NULL, irq_flags);
     return result;
 }
 
 bool dns_is_pending(void)
 {
-    return !g_pending_query.completed && g_pending_query.id != 0;
+    return !g_legacy.query.completed && g_legacy.query.id != 0;
 }
 
 bool dns_get_result(uint8_t* out_ip)
 {
-    if (g_pending_query.completed && g_pending_query.success && out_ip != NULL) {
-        out_ip[0] = g_pending_query.resolved_ip[0];
-        out_ip[1] = g_pending_query.resolved_ip[1];
-        out_ip[2] = g_pending_query.resolved_ip[2];
-        out_ip[3] = g_pending_query.resolved_ip[3];
+    const dns_pending_query_t* query = &g_legacy.query;
+    if (query->completed && query->success && query->type == DNS_QUERY_A && out_ip) {
+        for (unsigned i = 0; i < 4; i++) out_ip[i] = query->resolved_ip[i];
         return true;
     }
     return false;
@@ -667,9 +660,10 @@ bool dns_get_result(uint8_t* out_ip)
 
 bool dns_get_reverse_result(char* out_name, int max_len)
 {
-    if (g_pending_query.completed && g_pending_query.success && 
-        g_pending_query.type == DNS_QUERY_PTR && out_name != NULL) {
-        str_copy(out_name, g_pending_query.resolved_name, max_len);
+    const dns_pending_query_t* query = &g_legacy.query;
+    if (query->completed && query->success && query->type == DNS_QUERY_PTR &&
+        out_name && max_len > 0) {
+        str_copy(out_name, query->resolved_name, max_len);
         return true;
     }
     return false;
@@ -677,8 +671,8 @@ bool dns_get_reverse_result(char* out_name, int max_len)
 
 bool dns_get_cname(char* out_cname, int max_len)
 {
-    if (g_pending_query.has_cname && out_cname != NULL) {
-        str_copy(out_cname, g_pending_query.cname, max_len);
+    if (g_legacy.query.has_cname && out_cname && max_len > 0) {
+        str_copy(out_cname, g_legacy.query.cname, max_len);
         return true;
     }
     return false;

@@ -39,6 +39,12 @@
 #define PAGE_PAT_4K         (1ULL << 7)   /* PAT bit dans une PTE 4 KiB */
 #define PAGE_GLOBAL         (1ULL << 8)   /* Page globale */
 #define PAGE_OWNED          (1ULL << 9)   /* Page physique détenue par ce PML4 */
+/* Bits logiciels copy-on-write (PTE 4 KiB user PAGE_OWNED uniquement) :
+ * PAGE_COW marque un frame prive partage apres fork (PAGE_RW retire) ;
+ * PAGE_COW_RW memorise que l'ecriture est logiquement permise et sera
+ * accordee apres rupture du partage. */
+#define PAGE_COW            (1ULL << 10)
+#define PAGE_COW_RW         (1ULL << 11)
 #define PAGE_PAT_HUGE       (1ULL << 12)  /* PAT bit dans PDE/PDPTE huge */
 #define PAGE_NX             (1ULL << 63)  /* No-Execute */
 
@@ -235,6 +241,8 @@ int vmm_map_page_in_dir(page_directory_t* dir, uint64_t phys, uint64_t virt, uin
 
 /* Inclut les pages residentes rendues non presentes par PROT_NONE. */
 uint64_t vmm_get_page_entry(page_directory_t *dir, uint64_t virt);
+/* Lit puis efface le bit D materiel d'une PTE 4 KiB (invlpg inclus). */
+bool vmm_test_and_clear_dirty(page_directory_t *dir, uint64_t virt);
 
 /* Parcours sparse ; release libere uniquement les frames PAGE_OWNED. */
 void vmm_update_range(page_directory_t *dir, uint64_t start, uint64_t end,
@@ -250,14 +258,34 @@ page_directory_t* vmm_get_kernel_directory(void);
 
 /**
  * Clone un espace d'adressage (pour fork).
- * Les pages user détenues sont copiées profondément ; les mappings externes
- * non détenus restent partagés. Les mappings kernel/MMIO sont installés par
- * vmm_create_directory() et ne deviennent jamais propriété du processus.
+ * Les pages user détenues (privées) sont partagées copy-on-write : leur
+ * compteur PMM est incrémenté et PAGE_RW est retiré dans les deux espaces
+ * (PAGE_COW/PAGE_COW_RW). Les mappings externes non détenus (SHM, page
+ * cache, framebuffer) restent partagés tels quels. Les mappings kernel/MMIO
+ * sont installés par vmm_create_directory() et ne deviennent jamais
+ * propriété du processus.
  * 
  * @param src  Page Directory source
  * @return Nouveau Page Directory, ou NULL si échec
  */
 page_directory_t* vmm_clone_directory(page_directory_t* src);
+
+/*
+ * Rompt le partage copy-on-write de la page user contenant virt :
+ * rend la page inscriptible si ce PML4 en est le dernier detenteur, sinon
+ * la copie dans un nouveau frame. Retourne 0 si la page est (desormais)
+ * inscriptible, -ENOMEM si la copie est impossible (rien n'est modifie)
+ * ou -EFAULT si la page n'est pas une page COW logiquement inscriptible.
+ */
+int vmm_cow_break(page_directory_t *dir, uint64_t virt);
+
+/*
+ * Point d'appel unique d'invalidation TLB apres modification de PTE d'un
+ * espace d'adressage. Implementation locale (invlpg/rechargement CR3 si dir
+ * est actif) ; l'implementation SMP devra y ajouter les IPI vers les autres
+ * CPU executant cet espace.
+ */
+void vmm_tlb_shootdown(page_directory_t *dir, uint64_t va, uint64_t len);
 
 /**
  * Vérifie si une adresse est mappée dans un PML4 spécifique.

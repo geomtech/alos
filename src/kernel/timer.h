@@ -74,9 +74,17 @@ void timer_init(uint32_t frequency);
 
 /**
  * Retourne le nombre de ticks depuis le démarrage.
+ * Un tick vaut 1 ms ; dérivé du TSC quand il est utilisable, sinon du nombre
+ * d'interruptions timer.
  * @return Nombre de ticks
  */
 uint64_t timer_get_ticks(void);
+
+/**
+ * Nombre brut d'interruptions timer reçues par le BSP (détection de blocage
+ * de la livraison des IRQ ; ce n'est pas une mesure du temps).
+ */
+uint64_t timer_get_irq_count(void);
 
 /**
  * Retourne le temps écoulé depuis le démarrage en millisecondes.

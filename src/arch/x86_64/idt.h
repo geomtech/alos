@@ -79,8 +79,19 @@ void idt_set_gate(uint8_t num, uint64_t handler, uint16_t selector,
 void exception_handler(struct interrupt_frame *frame);
 
 /**
+ * Exception handler with an explicit page-fault address (used when an AP
+ * delegates a #PF to the BSP: the BSP's CR2 is not that of the fault).
+ */
+void exception_handler_cr2(struct interrupt_frame *frame, uint64_t cr2);
+
+/**
  * Generic IRQ handler (called from assembly).
  */
 void irq_handler(struct interrupt_frame *frame);
+
+/**
+ * Envoie un EOI au LAPIC si l'IOAPIC est actif, sinon au PIC 8259.
+ */
+void irq_send_eoi(uint8_t irq);
 
 #endif /* X86_64_IDT_H */

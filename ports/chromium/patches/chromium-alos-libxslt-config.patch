@@ -1,0 +1,28 @@
+diff --git a/third_party/libxslt/BUILD.gn b/third_party/libxslt/BUILD.gn
+--- a/third_party/libxslt/BUILD.gn
++++ b/third_party/libxslt/BUILD.gn
+@@ -94,6 +94,9 @@ static_library("libxslt") {
+   cflags = []
+   if (is_linux || is_chromeos || is_android || is_fuchsia) {
+     include_dirs = [ "linux" ]
++  } else if (is_alos) {
++    sources += [ "alos/config.h" ]
++    include_dirs = [ "alos" ]
+   } else if (is_win) {
+     include_dirs = [ "win32" ]
+     cflags += [
+diff --git a/third_party/libxslt/alos/config.h b/third_party/libxslt/alos/config.h
+new file mode 100644
+--- /dev/null
++++ b/third_party/libxslt/alos/config.h
+@@ -0,0 +1,10 @@
++#ifndef LIBXSLT_ALOS_CONFIG_H_
++#define LIBXSLT_ALOS_CONFIG_H_
++
++#define HAVE_CLOCK_GETTIME 1
++#define HAVE_STAT 1
++#define HAVE_SYS_STAT_H 1
++#define HAVE_SYS_TYPES_H 1
++#define HAVE_UNISTD_H 1
++
++#endif  // LIBXSLT_ALOS_CONFIG_H_

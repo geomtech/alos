@@ -1,0 +1,73 @@
+diff --git a/components/policy/core/common/cloud/cloud_policy_util.cc b/components/policy/core/common/cloud/cloud_policy_util.cc
+--- a/components/policy/core/common/cloud/cloud_policy_util.cc
++++ b/components/policy/core/common/cloud/cloud_policy_util.cc
+@@ -27,8 +27,12 @@
+ #include <unistd.h>
+ #endif
+ 
+-#if BUILDFLAG(IS_APPLE)
+-#include <stddef.h>
++#if BUILDFLAG(IS_ALOS)
++#include <sys/utsname.h>
++#endif
++
++#if BUILDFLAG(IS_APPLE)
++#include <stddef.h>
+ #include <sys/sysctl.h>
+ #endif
+ 
+@@ -83,8 +87,11 @@
+ 
+ namespace em = enterprise_management;
+ 
+-std::string GetMachineName() {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA)
++std::string GetMachineName() {
++#if BUILDFLAG(IS_ALOS)
++  struct utsname info;
++  return uname(&info) == 0 ? std::string(info.nodename) : std::string();
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA)
+   char hostname[HOST_NAME_MAX];
+   if (gethostname(hostname, HOST_NAME_MAX) == 0)  // Success.
+     return hostname;
+@@ -140,8 +147,8 @@
+ 
+ std::string GetOSVersion() {
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_APPLE) || \
+-    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
+-  return base::SysInfo::OperatingSystemVersion();
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS)
++  return base::SysInfo::OperatingSystemVersion();
+ #elif BUILDFLAG(IS_WIN)
+   base::win::OSInfo::VersionNumber version_number =
+       base::win::OSInfo::GetInstance()->version_number();
+@@ -153,9 +160,13 @@
+ #endif
+ }
+ 
+-std::string GetOSPlatform() {
+-  return std::string(version_info::GetOSType());
+-}
++std::string GetOSPlatform() {
++#if BUILDFLAG(IS_ALOS)
++  return "ALOS";
++#else
++  return std::string(version_info::GetOSType());
++#endif
++}
+ 
+ std::string GetOSArchitecture() {
+   return base::SysInfo::OperatingSystemArchitecture();
+@@ -188,8 +199,10 @@
+   if (!user)
+     return std::string();
+   return user->GetAccountId().GetUserEmail();
+-#elif BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
+-  // TODO(crbug.com/40200780): This should be fully implemented when there is
++#elif BUILDFLAG(IS_ALOS)
++  return std::string();
++#elif BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++  // TODO(crbug.com/40200780): This should be fully implemented when there is
+   // support in fuchsia.
+   return std::string();
+ #else

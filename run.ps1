@@ -11,6 +11,8 @@
     .\run.ps1 disk         # Rebuild disk.img only
     .\run.ps1 clean        # Clean build artifacts
     .\run.ps1 debug        # Run QEMU with GDB server (port 1234)
+    .\run.ps1 run -Accel whpx  # Run with Windows Hypervisor Platform (auto = whpx, else tcg)
+    .\run.ps1 run -Cpu qemu64 -Smp 1  # Override CPU model (default: max) and vCPU count (default: 4)
 #>
 
 param(
@@ -21,7 +23,20 @@ param(
     # Ajoute un virtio-gpu-pci (pilote GPU ALOS) en plus de bochs-display :
     # le desktop s'y affiche ; l'afficher via le menu View de la fenetre QEMU
     # (console virtio-gpu). Sans ce switch, l'affichage reste le framebuffer Limine.
-    [switch]$VirtioGpu
+    [switch]$VirtioGpu,
+
+    # Accelerateur QEMU : tcg (defaut, emulation), whpx (Windows Hypervisor
+    # Platform) ou auto (whpx puis repli natif de QEMU sur tcg).
+    [ValidateSet("tcg", "whpx", "auto")]
+    [string]$Accel = "tcg",
+
+    # Modele CPU QEMU : max par defaut (active AVX/XSAVE pour Skia, V8 et
+    # BoringSSL) ; passer qemu64 pour la compatibilite FXSAVE de base.
+    [string]$Cpu = "max",
+
+    # Nombre de vCPU QEMU (1..16, defaut : 4).
+    [ValidateRange(1, 16)]
+    [int]$Smp = 4
 )
 
 $ErrorActionPreference = "Stop"
@@ -47,6 +62,13 @@ function Assert-File($path, $name) {
     }
 }
 
+function Get-ChromiumBuildArguments {
+    docker volume inspect alos-chromium *>$null
+    if ($LASTEXITCODE -ne 0) { return @() }
+    return @("-v", "alos-chromium:/chromium:ro",
+        "-e", "CHROMIUM_RUNTIME_DIR=/chromium/out/alos-blink")
+}
+
 # === Actions ===
 
 function Invoke-Build {
@@ -68,7 +90,8 @@ function Invoke-Build {
 
     # Run build inside Docker container
     Write-Step "Compiling kernel + creating ISO"
-    docker run --rm -v "${PROJECT_DIR}:/root/env" $DOCKER_IMAGE make clean iso
+    $chromiumArgs = Get-ChromiumBuildArguments
+    docker run --rm $chromiumArgs -v "${PROJECT_DIR}:/root/env" $DOCKER_IMAGE make clean iso
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Build failed!" -ForegroundColor Red
         exit 1
@@ -83,7 +106,8 @@ function Invoke-Build {
 function Invoke-Disk {
     Write-Step "Rebuilding disk.img via Docker"
 
-    docker run --rm -v "${PROJECT_DIR}:/root/env" $DOCKER_IMAGE make disk.img
+    $chromiumArgs = Get-ChromiumBuildArguments
+    docker run --rm $chromiumArgs -v "${PROJECT_DIR}:/root/env" $DOCKER_IMAGE make disk.img
     if ($LASTEXITCODE -ne 0) {
         Write-Host "disk.img build failed!" -ForegroundColor Red
         exit 1
@@ -110,12 +134,14 @@ function Invoke-Run {
     $qemuArgs = @(
         "-cdrom", (Join-Path $PROJECT_DIR "alos.iso"),
         "-m", "4096M",
-        "-cpu", "qemu64",
-        "-smp", "2",
+        "-cpu", $Cpu,
+        "-smp", [string]$Smp,
         "-drive", "if=pflash,format=raw,readonly=on,file=$OVMF_CODE",
         "-boot", "d",
         "-netdev", "user,id=net0,net=10.0.2.0/24,dhcpstart=10.0.2.15,hostfwd=tcp::8080-:80",
         "-device", "virtio-net-pci,netdev=net0",
+        "-object", "rng-builtin,id=alos_rng",
+        "-device", "virtio-rng-pci,rng=alos_rng,disable-modern=on",
         "-drive", "file=$(Join-Path $PROJECT_DIR 'disk.img'),format=raw,index=0,media=disk",
         "-vga", "none",
         "-device", "bochs-display",
@@ -123,6 +149,11 @@ function Invoke-Run {
         "-no-reboot",
         "-no-shutdown"
     )
+
+    switch ($Accel) {
+        "whpx" { $qemuArgs += @("-accel", "whpx") }
+        "auto" { $qemuArgs += @("-accel", "whpx", "-accel", "tcg") }
+    }
 
     if ($VirtioGpu) {
         $qemuArgs += @("-device", "virtio-gpu-pci")
@@ -135,7 +166,10 @@ function Invoke-Run {
     Write-Host "  Serial log: $serial_log" -ForegroundColor DarkGray
     Write-Host "  Network:    NAT (host:8080 -> guest:80)" -ForegroundColor DarkGray
     Write-Host "  RAM:        4 GB" -ForegroundColor DarkGray
+    Write-Host "  CPU:        $Cpu" -ForegroundColor DarkGray
+    Write-Host "  SMP:        $Smp" -ForegroundColor DarkGray
     Write-Host "  Firmware:   UEFI (EDK2)" -ForegroundColor DarkGray
+    Write-Host "  Accel:      $Accel" -ForegroundColor DarkGray
     if ($Debug) {
         Write-Host "  GDB:        localhost:1234 (waiting for connection)" -ForegroundColor Yellow
     }

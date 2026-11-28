@@ -107,7 +107,9 @@ int main(void) {
     struct flock lock = {0};
     lock.l_type = F_WRLCK;
     lock.l_whence = SEEK_SET;
-    CHECK(fcntl(fd, F_SETLK, &lock) == -1 && errno == ENOTSUP);
+    CHECK(fcntl(fd, F_SETLK, &lock) == 0);
+    lock.l_type = F_WRLCK;
+    CHECK(fcntl(fd, F_GETLK, &lock) == 0 && lock.l_type == F_UNLCK);
     CHECK(fsync(fd) == 0);
     CHECK(close(duplicate) == 0);
     CHECK(close(fd) == 0);

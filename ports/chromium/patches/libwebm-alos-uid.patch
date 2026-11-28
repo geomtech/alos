@@ -1,0 +1,35 @@
+diff --git a/mkvmuxer/mkvmuxerutil.cc b/mkvmuxer/mkvmuxerutil.cc
+--- a/mkvmuxer/mkvmuxerutil.cc
++++ b/mkvmuxer/mkvmuxerutil.cc
+@@ -10,6 +10,8 @@
+ #ifdef __ANDROID__
+ #include <fcntl.h>
++#endif
++#if defined(__ANDROID__) || defined(__ALOS__)
+ #include <unistd.h>
+ #endif
+ 
+ #include <cassert>
+@@ -614,6 +616,14 @@
+ uint64 MakeUID(unsigned int* seed) {
+   uint64 uid = 0;
+ 
++#if defined(__ALOS__)
++  (void)seed;
++  unsigned char bytes[7];
++  if (getentropy(bytes, sizeof(bytes)) != 0)
++    std::abort();
++  for (unsigned char byte : bytes)
++    uid = (uid << 8) | byte;
++#else
+   for (int i = 0; i < 7; ++i) {  // avoid problems with 8-byte values
+     uid <<= 8;
+ 
+@@ -639,6 +649,7 @@ uint64 MakeUID(unsigned int* seed) {
+     uid |= n;
+   }
++#endif
+ 
+   return uid;
+ }
+ 

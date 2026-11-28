@@ -1,5 +1,9 @@
 param(
-    [int]$Tail = 200
+    [int]$Tail = 200,
+    [ValidateSet("tcg", "whpx", "auto")]
+    [string]$Accel = "auto",
+    [ValidateRange(1, 16)]
+    [int]$Smp = 4
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,10 +28,11 @@ if (Test-Path -LiteralPath $serialLog) {
 Write-Host "=== Starting ALOS debug session ==="
 Write-Host "Build/QEMU output will open in a second PowerShell window."
 Write-Host "This window will show kernel serial logs as soon as QEMU creates serial.log."
+Write-Host "QEMU: $Accel, $Smp vCPUs."
 Write-Host ""
 
 $quotedRunScript = '"' + $runScript + '"'
-$arguments = "-NoProfile -ExecutionPolicy Bypass -NoExit -File $quotedRunScript"
+$arguments = "-NoProfile -ExecutionPolicy Bypass -NoExit -File $quotedRunScript all -Accel $Accel -Smp $Smp"
 $runner = Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -PassThru
 
 while (-not (Test-Path -LiteralPath $serialLog)) {

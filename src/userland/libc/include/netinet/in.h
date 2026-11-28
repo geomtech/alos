@@ -5,6 +5,8 @@ typedef uint32_t in_addr_t;
 typedef uint16_t in_port_t;
 struct in_addr { in_addr_t s_addr; };
 struct in6_addr { unsigned char s6_addr[16]; };
+#define IN6ADDR_ANY_INIT {{0}}
+#define IN6ADDR_LOOPBACK_INIT {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}
 struct sockaddr_in {
     sa_family_t sin_family; in_port_t sin_port;
     struct in_addr sin_addr; unsigned char sin_zero[8];
@@ -19,6 +21,8 @@ struct ipv6_mreq { struct in6_addr ipv6mr_multiaddr; unsigned int ipv6mr_interfa
 #ifdef __cplusplus
 extern "C" {
 #endif
+extern const struct in6_addr in6addr_any;
+extern const struct in6_addr in6addr_loopback;
 uint32_t htonl(uint32_t);
 uint16_t htons(uint16_t);
 uint32_t ntohl(uint32_t);

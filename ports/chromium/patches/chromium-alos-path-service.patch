@@ -1,0 +1,32 @@
+diff --git a/base/path_service.cc b/base/path_service.cc
+--- a/base/path_service.cc
++++ b/base/path_service.cc
+@@ -44,7 +44,7 @@ bool PathProviderAndroid(int key, FilePath* result);
+ #elif BUILDFLAG(IS_FUCHSIA)
+ bool PathProviderFuchsia(int key, FilePath* result);
+-#elif BUILDFLAG(IS_POSIX)
++#elif BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ALOS)
+ // PathProviderPosix is the default path provider on POSIX OSes other than
+ // Mac and Android.
+ bool PathProviderPosix(int key, FilePath* result);
+ #endif
+@@ -122,7 +122,8 @@ Provider base_provider_fuchsia = {PathProviderFuchsia, &base_provider,
+                                   true};
+ #endif
+ 
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_APPLE) && !BUILDFLAG(IS_ANDROID) && \
++    !BUILDFLAG(IS_ALOS)
+ Provider posix_provider = {PathProviderPosix, &base_provider,
+ #ifndef NDEBUG
+                            PATH_POSIX_START, PATH_POSIX_END,
+@@ -153,6 +154,9 @@ struct PathData {
+     providers = &base_provider_android;
+ #elif BUILDFLAG(IS_FUCHSIA)
+     providers = &base_provider_fuchsia;
++#elif BUILDFLAG(IS_ALOS)
++    // The portable provider and explicit overrides are available on ALOS.
++    providers = &base_provider;
+ #elif BUILDFLAG(IS_POSIX)
+     providers = &base_provider_posix;
+ #endif

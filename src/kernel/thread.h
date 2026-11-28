@@ -239,6 +239,10 @@ struct thread {
     /* Liste chaînée pour le scheduler */
     thread_t *sched_next;           /* Prochain dans la run queue */
     thread_t *sched_prev;           /* Précédent dans la run queue */
+    /* 1 si le thread est chaîné dans une run queue (protégé par
+     * g_scheduler_lock) : rend la mise en file idempotente quand un AP
+     * réveille un thread que le BSP est encore en train de quitter. */
+    volatile uint8_t on_runqueue;
     
     /* Liste de tous les threads d'un process */
     thread_t *proc_next;            /* Prochain thread du même process */
@@ -246,6 +250,12 @@ struct thread {
     /* Préemption */
     volatile uint32_t preempt_count;    /* > 0 = préemption désactivée */
     volatile bool preempt_pending;      /* Préemption demandée mais différée */
+
+    /* SMP maître/esclave (voir docs/SMP.md) */
+    volatile uint32_t smp_cpu;          /* AP exécutant le thread (0 = aucun) */
+    volatile uint8_t smp_user_ready;    /* rsp = frame Ring 3, éligible pour un AP */
+    uint64_t smp_cr2;                   /* CR2 d'un #PF reçu sur un AP */
+    uint32_t smp_entry_cpu;             /* CPU d'origine de l'entrée noyau */
 };
 
 /* ========================================
@@ -329,7 +339,7 @@ thread_t *thread_create_in_process(process_t *proc, const char *name,
                                    uint32_t stack_size, thread_priority_t priority);
 
 /**
- * Crée un thread user mode pour un processus.
+ * Crée un thread user mode pour un processus, sans le rendre exécutable.
  * Le thread démarrera en Ring 3 à l'adresse entry_point avec la stack user_esp.
  * 
  * @param proc        Processus propriétaire
@@ -348,6 +358,8 @@ thread_t *thread_create_user(process_t *proc, const char *name,
 /**
  * Crée un thread user à partir d'un frame d'interruption sauvegardé.
  * Utilisé par fork() pour reprendre exactement après le syscall.
+ * Le thread n'est pas mis dans le scheduler : l'appelant appelle
+ * scheduler_enqueue_user() une fois l'enfant entièrement initialisé.
  */
 thread_t *thread_create_user_from_frame(process_t *proc, const char *name,
                                         const interrupt_frame_t *frame,
@@ -465,6 +477,25 @@ void scheduler_tick(void);
  */
 uint64_t scheduler_preempt(interrupt_frame_t *frame);
 
+/*
+ * SMP asymétrique. Les AP reprennent les trames Ring 3 publiées et peuvent
+ * traiter certaines entrées noyau sans transférer le thread au BSP.
+ *
+ * scheduler_preempt_force : préemption immédiate d'une frame Ring 3 (ou du
+ * thread idle) sur le BSP, ex. après une IPI de reschedule ou le retour d'une
+ * entrée noyau déléguée par un AP. Retourne le nouveau RSP ou 0.
+ * scheduler_finish_switch : appelé par l'assembleur une fois la pile du
+ * thread préempté quittée ; publie ce thread pour les AP.
+ * scheduler_ap_pick : sous le verrou du scheduler, retire le thread éligible
+ * le plus prioritaire autorisé sur cpu. Si current est fourni et garde la
+ * priorité, la tranche est renouvelée et la fonction retourne NULL.
+ * scheduler_ap_requeue : remet un thread quitté par un AP en file.
+ */
+uint64_t scheduler_preempt_force(interrupt_frame_t *frame);
+void scheduler_finish_switch(void);
+thread_t *scheduler_ap_pick(uint32_t cpu, thread_t *current);
+void scheduler_ap_requeue(thread_t *thread, bool eligible);
+
 /**
  * Force un context switch.
  */
@@ -474,6 +505,7 @@ void scheduler_schedule(void);
  * Ajoute un thread à la run queue.
  */
 void scheduler_enqueue(thread_t *thread);
+void scheduler_enqueue_user(thread_t *thread);
 
 /**
  * Retire un thread de la run queue.

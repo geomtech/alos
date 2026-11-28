@@ -1,0 +1,66 @@
+diff --git a/crypto/cipher/cipher.c b/crypto/cipher/cipher.c
+--- a/crypto/cipher/cipher.c
++++ b/crypto/cipher/cipher.c
+@@ -612,6 +612,25 @@ srtp_err_status_t srtp_cipher_type_self_test(const srtp_cipher_type_t *ct)
+     return srtp_cipher_type_test(ct, ct->test_data);
+ }
+ 
++#if defined(__ALOS__)
++#define CIPHER_BENCHMARK_TICKS_PER_SEC 1000000
++static int64_t cipher_benchmark_now(void)
++{
++    struct timespec now;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0) {
++        return -1;
++    }
++    return (int64_t)now.tv_sec * CIPHER_BENCHMARK_TICKS_PER_SEC +
++           now.tv_nsec / 1000;
++}
++#else
++#define CIPHER_BENCHMARK_TICKS_PER_SEC CLOCKS_PER_SEC
++static int64_t cipher_benchmark_now(void)
++{
++    return clock();
++}
++#endif
++
+ /*
+  * cipher_bits_per_second(c, l, t) computes (an estimate of) the
+  * number of bits that a cipher implementation can encrypt in a second
+@@ -629,7 +648,7 @@ uint64_t srtp_cipher_bits_per_second(srtp_cipher_t *c,
+ {
+     int i;
+     v128_t nonce;
+-    clock_t timer;
++    int64_t start, end;
+     unsigned char *enc_buf;
+     unsigned int len = octets_in_buffer;
+     uint32_t tag_len = SRTP_MAX_TAG_LEN;
+@@ -642,7 +661,7 @@ uint64_t srtp_cipher_bits_per_second(srtp_cipher_t *c,
+     }
+     /* time repeated trials */
+     v128_set_to_zero(&nonce);
+-    timer = clock();
++    start = cipher_benchmark_now();
+     for (i = 0; i < num_trials; i++, nonce.v32[3] = i) {
+         // Set IV
+         if (srtp_cipher_set_iv(c, (uint8_t *)&nonce, srtp_direction_encrypt) !=
+@@ -674,14 +693,14 @@ uint64_t srtp_cipher_bits_per_second(srtp_cipher_t *c,
+             }
+         }
+     }
+-    timer = clock() - timer;
++    end = cipher_benchmark_now();
+ 
+     srtp_crypto_free(enc_buf);
+ 
+-    if (timer == 0) {
+-        /* Too fast! */
++    if (start < 0 || end <= start) {
+         return 0;
+     }
+ 
+-    return (uint64_t)CLOCKS_PER_SEC * num_trials * 8 * octets_in_buffer / timer;
++    return (uint64_t)CIPHER_BENCHMARK_TICKS_PER_SEC * num_trials * 8 *
++           octets_in_buffer / (end - start);
+ }

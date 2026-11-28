@@ -1,0 +1,48 @@
+assert(is_alos, "This executable targets native ALOS only.")
+
+set_defaults("executable") {
+  inputs = [
+    "/alos/src/userland/libc/crt0.o",
+    "/alos/src/userland/libc/libc.a",
+    "/alos/src/userland/libm/libm.a",
+    "/libcxx/lib/libc++.a",
+    "/libcxx/lib/libc++abi.a",
+    "/alos/ports/chromium/build/link-native.py",
+  ]
+}
+
+executable("blink_wtf_smoke") {
+  sources = [ "blink-wtf-smoke.cc" ]
+  deps = [ "//third_party/blink/renderer/platform/wtf" ]
+}
+
+executable("sqlite_smoke") {
+  sources = [ "sqlite-smoke.c" ]
+  deps = [ "//third_party/sqlite" ]
+}
+
+executable("blink_font_smoke") {
+  sources = [ "blink-font-smoke.cc" ]
+  deps = [
+    "//base",
+    "//skia",
+  ]
+}
+
+executable("blink_platform_smoke") {
+  sources = [ "blink-platform-smoke.cc" ]
+  deps = [
+    "//base",
+    "//base:i18n",
+    "//third_party/blink/renderer/platform",
+    "//third_party/icu",
+  ]
+}
+
+executable("blink_core_smoke") {
+  sources = [ "blink-core-smoke.cc" ]
+  deps = [
+    "//base",
+    "//third_party/blink/renderer/core",
+  ]
+}

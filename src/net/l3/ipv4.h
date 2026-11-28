@@ -2,6 +2,7 @@
 #ifndef NET_IPV4_H
 #define NET_IPV4_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "../l2/ethernet.h"
 
@@ -69,8 +70,9 @@ void ipv4_handle_packet(struct NetInterface* netif, ethernet_header_t* eth, uint
  * @param protocol   Protocole (1=ICMP, 6=TCP, 17=UDP)
  * @param payload    Données à envoyer
  * @param payload_len Longueur des données
+ * @return true si le pilote a accepté la trame
  */
-void ipv4_send_packet(struct NetInterface* netif, uint8_t* dest_mac, uint8_t* dest_ip, 
+bool ipv4_send_packet(struct NetInterface* netif, uint8_t* dest_mac, uint8_t* dest_ip,
                       uint8_t protocol, uint8_t* payload, int payload_len);
 
 /**

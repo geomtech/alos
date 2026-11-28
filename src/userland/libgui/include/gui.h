@@ -22,6 +22,7 @@ typedef struct {
   uint32_t buttons;
   uint32_t modifiers;
   int focused;
+  int32_t scroll_y; /* Crans verticaux, positifs vers le bas. */
 } gui_event_t;
 
 gui_window_t *gui_create_window(const char *title, uint32_t width,

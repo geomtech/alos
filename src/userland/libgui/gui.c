@@ -157,6 +157,7 @@ static void queue_event(const gui_wire_message_t *wire) {
   event->buttons = wire->body.event.buttons;
   event->modifiers = wire->body.event.modifiers;
   event->focused = (int)wire->body.event.focused;
+  event->scroll_y = wire->body.event.scroll_y;
 }
 
 static int pump_one(uint32_t timeout_ms) {

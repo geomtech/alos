@@ -1,0 +1,39 @@
+diff --git a/src/vxworks.h b/src/vxworks.h
+--- a/src/vxworks.h
++++ b/src/vxworks.h
+@@ -27,7 +27,9 @@
+ #else
+ /* This is not VxWorks. */
+ #define OS_VXWORKS 0
++#if !defined(__ALOS__)
+ #define HAVE_FCHOWN 1
++#endif
+ #define HAVE_READLINK 1
+ #define HAVE_LSTAT 1
+ #endif /* defined(_WRS_KERNEL) */
+diff --git a/amalgamation/sqlite3.c b/amalgamation/sqlite3.c
+--- a/amalgamation/sqlite3.c
++++ b/amalgamation/sqlite3.c
+@@ -171,7 +171,9 @@
+ #else
+ /* This is not VxWorks. */
+ #define OS_VXWORKS 0
++#if !defined(__ALOS__)
+ #define HAVE_FCHOWN 1
++#endif
+ #define HAVE_READLINK 1
+ #define HAVE_LSTAT 1
+ #endif /* defined(_WRS_KERNEL) */
+diff --git a/amalgamation_dev/sqlite3.c b/amalgamation_dev/sqlite3.c
+--- a/amalgamation_dev/sqlite3.c
++++ b/amalgamation_dev/sqlite3.c
+@@ -171,7 +171,9 @@
+ #else
+ /* This is not VxWorks. */
+ #define OS_VXWORKS 0
++#if !defined(__ALOS__)
+ #define HAVE_FCHOWN 1
++#endif
+ #define HAVE_READLINK 1
+ #define HAVE_LSTAT 1
+ #endif /* defined(_WRS_KERNEL) */

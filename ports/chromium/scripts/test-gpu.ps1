@@ -1,6 +1,9 @@
 param(
     [switch]$SkipBuild,
     [string]$Cpu = "qemu64",
+    # tcg (defaut), whpx, ou auto (whpx puis repli natif de QEMU sur tcg).
+    [ValidateSet("tcg", "whpx", "auto")]
+    [string]$Accel = "tcg",
     [string]$Qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe",
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("alos-gpu-" + [guid]::NewGuid())),
     [int]$QmpPort = 4488,
@@ -39,6 +42,10 @@ $arguments = @(
     "-qmp", "tcp:127.0.0.1:$QmpPort,server=on,wait=off",
     "-no-reboot", "-no-shutdown"
 )
+switch ($Accel) {
+    "whpx" { $arguments += @("-accel", "whpx") }
+    "auto" { $arguments += @("-accel", "whpx", "-accel", "tcg") }
+}
 if ($null -ne $start.ArgumentList) {
     foreach ($a in $arguments) { $start.ArgumentList.Add([string]$a) }
 } else {

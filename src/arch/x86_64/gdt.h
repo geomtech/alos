@@ -16,6 +16,7 @@
  * - Index 3: User Data (0x18, selector 0x1B with RPL=3)
  * - Index 4: User Code 64-bit (0x20, selector 0x23 with RPL=3)
  * - Index 5-6: TSS (16 bytes in 64-bit mode)
+ * - Index 7+: TSS des AP (CPU n : index 5 + 2n, sélecteur 0x28 + 16n)
  */
 #define GDT_NULL            0x00
 #define GDT_KERNEL_CODE     0x08    /* Index 1, Ring 0 */
@@ -24,8 +25,11 @@
 #define GDT_USER_CODE       0x23    /* Index 4, Ring 3 (0x20 + 3) */
 #define GDT_TSS             0x28    /* Index 5, Ring 0 */
 
-/* Number of GDT entries (including 16-byte TSS) */
-#define GDT_ENTRIES         7
+/* Nombre maximal de CPU disposant d'un descripteur TSS (BSP compris) */
+#define GDT_MAX_CPUS        16
+
+/* Number of GDT entries (including one 16-byte TSS per CPU) */
+#define GDT_ENTRIES         (5 + 2 * GDT_MAX_CPUS)
 
 /* ========================================
  * GDT Entry Structure (8 bytes)
@@ -101,5 +105,18 @@ void tss_set_rsp0(uint64_t rsp0);
  * Get the TSS structure.
  */
 struct tss* tss_get(void);
+
+/**
+ * Installe le descripteur TSS d'un AP (cpu >= 1) dans la GDT partagée.
+ * Appelé uniquement par le BSP avant le démarrage de cet AP.
+ * Retourne le sélecteur TSS, ou 0 si cpu est hors limites.
+ */
+uint16_t gdt_install_cpu_tss(uint32_t cpu, struct tss *cpu_tss);
+
+/**
+ * Charge la GDT partagée sur le CPU courant (AP), recharge les segments
+ * et charge le TSS indiqué. Remet la base GS à zéro (rechargement de GS).
+ */
+void gdt_load_cpu(uint16_t tss_selector);
 
 #endif /* X86_64_GDT_H */

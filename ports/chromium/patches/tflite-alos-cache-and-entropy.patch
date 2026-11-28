@@ -1,0 +1,168 @@
+diff --git a/tensorflow/lite/delegates/serialization.cc b/tensorflow/lite/delegates/serialization.cc
+--- a/tensorflow/lite/delegates/serialization.cc
++++ b/tensorflow/lite/delegates/serialization.cc
+@@ -19,10 +19,10 @@
+ #if defined(_WIN32)
+ #include <fstream>
+ #include <iostream>
+-#else
+-#include <errno.h>
+-#include <fcntl.h>
+-#include <sys/file.h>
++#elif !defined(__ALOS__)
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/file.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+@@ -90,8 +90,12 @@
+ TfLiteStatus SerializationEntry::SetData(TfLiteContext* context,
+                                          const char* data,
+                                          const size_t size) const {
+-  auto filepath = GetFilePath(cache_dir_, model_token_, fingerprint_);
+-  // Temporary file to write data to.
++#if defined(__ALOS__)
++  // Delegate disk caches require locking primitives the ALOS VFS lacks.
++  return kTfLiteDelegateDataWriteError;
++#else
++  auto filepath = GetFilePath(cache_dir_, model_token_, fingerprint_);
++  // Temporary file to write data to.
+   const std::string temp_filepath =
+       JoinPath(cache_dir_, (model_token_ + std::to_string(fingerprint_) +
+                             std::to_string(time(nullptr))));
+@@ -157,8 +161,9 @@
+   TFLITE_LOG(TFLITE_LOG_INFO, "Wrote serialized data for model %s (%d B) to %s",
+              model_token_.c_str(), size, filepath.c_str());
+ 
+-  return kTfLiteOk;
+-}
+-
+-TfLiteStatus SerializationEntry::GetData(TfLiteContext* context,
++  return kTfLiteOk;
++#endif  // defined(__ALOS__)
++}
++
++TfLiteStatus SerializationEntry::GetData(TfLiteContext* context,
+                                          std::string* data) const {
+@@ -165,5 +170,9 @@
+-  if (!data) return kTfLiteError;
+-  auto filepath = GetFilePath(cache_dir_, model_token_, fingerprint_);
++  if (!data) return kTfLiteError;
++#if defined(__ALOS__)
++  data->clear();
++  return kTfLiteDelegateDataNotFound;
++#else
++  auto filepath = GetFilePath(cache_dir_, model_token_, fingerprint_);
+ 
+ #if defined(_WIN32)
+   std::ifstream cache_stream(filepath,
+@@ -234,11 +243,12 @@
+   } else {
+     TF_LITE_KERNEL_LOG(context, "No serialized data found: %s",
+                        filepath.c_str());
+-    return kTfLiteDelegateDataNotFound;
+-  }
+-}
+-
+-uint64_t Serialization::GetFingerprint(
++    return kTfLiteDelegateDataNotFound;
++  }
++#endif  // defined(__ALOS__)
++}
++
++uint64_t Serialization::GetFingerprint(
+     const std::string& model_token, const std::string& custom_key,
+     TfLiteContext* context, const TfLiteDelegateParams* delegate_params) {
+   // First incorporate model_token.
+diff --git a/tensorflow/lite/kernels/random_ops.cc b/tensorflow/lite/kernels/random_ops.cc
+--- a/tensorflow/lite/kernels/random_ops.cc
++++ b/tensorflow/lite/kernels/random_ops.cc
+@@ -15,7 +15,11 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
+-#include <random>
++#include <random>
++
++#if defined(__ALOS__)
++#include <unistd.h>
++#endif
+ 
+ #include "xla/tsl/lib/random/philox_random.h"
+ #include "xla/tsl/lib/random/random_distributions_utils.h"
+@@ -39,6 +43,7 @@
+ };
+ 
+ // Initialize the OpData based on the seed and seed2 values.
+-void InitializeOpData(TfLiteNode* node) {
+-  static std::mt19937_64* seed_generator = []() {
++TfLiteStatus InitializeOpData(TfLiteNode* node) {
++#if !defined(__ALOS__)
++  static std::mt19937_64* seed_generator = []() {
+     std::random_device device("/dev/urandom");
+@@ -45,5 +50,6 @@
+-    return new std::mt19937_64(device());
+-  }();
++    return new std::mt19937_64(device());
++  }();
++#endif
+   auto* params = static_cast<TfLiteRandomParams*>(node->builtin_data);
+   OpData* data = reinterpret_cast<OpData*>(node->user_data);
+   int64_t seed = params->seed;
+@@ -50,7 +56,14 @@
+   int64_t seed2 = params->seed2;
+   if (seed == 0 && seed2 == 0) {
+     // If both seeds are unspecified, generate non-deterministic random numbers.
+-    seed = (*seed_generator)();
+-    seed2 = (*seed_generator)();
++#if defined(__ALOS__)
++    int64_t seeds[2];
++    if (getentropy(seeds, sizeof(seeds)) != 0) return kTfLiteError;
++    seed = seeds[0];
++    seed2 = seeds[1];
++#else
++    seed = (*seed_generator)();
++    seed2 = (*seed_generator)();
++#endif
+   }
+   Generator rng(seed, seed2);
+@@ -57,5 +70,6 @@
+-  data->rng = rng;
+-}
++  data->rng = rng;
++  return kTfLiteOk;
++}
+ 
+ // Generates random numbers following a uniform distribution.
+ // Source: third_party/tensorflow/core/kernels/random_op.cc
+@@ -182,10 +196,10 @@
+   TF_LITE_ENSURE_EQ(context, NumDimensions(shape), 1);
+ 
+   // Initialize the random number generator
+-  InitializeOpData(node);
+-
+-  TfLiteTensor* output = GetOutput(context, node, 0);
+-  if (!IsConstantOrPersistentTensor(shape)) {
++  TF_LITE_ENSURE_OK(context, InitializeOpData(node));
++
++  TfLiteTensor* output = GetOutput(context, node, 0);
++  if (!IsConstantOrPersistentTensor(shape)) {
+     SetTensorToDynamic(output);
+     return kTfLiteOk;
+   }
+@@ -211,10 +225,10 @@
+   TF_LITE_ENSURE_EQ(context, num_samples->type, kTfLiteInt32);
+ 
+   // Initialize the random number generator
+-  InitializeOpData(node);
+-
+-  TfLiteTensor* output = GetOutput(context, node, 0);
+-  if (!IsConstantOrPersistentTensor(logits) ||
++  TF_LITE_ENSURE_OK(context, InitializeOpData(node));
++
++  TfLiteTensor* output = GetOutput(context, node, 0);
++  if (!IsConstantOrPersistentTensor(logits) ||
+       !IsConstantOrPersistentTensor(num_samples)) {
+     SetTensorToDynamic(output);
+     return kTfLiteOk;

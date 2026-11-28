@@ -1,0 +1,213 @@
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2759,8 +2759,12 @@
+     ]
+   }
+ 
+-  # Watching the local file system via the File System Access API is not
+-  # supported on Android or Fuchsia. Local file system access is not supported
++  if (is_alos) {
++    sources += [ "child_process_launcher_helper_alos.cc" ]
++  }
++
++  # Watching the local file system via the File System Access API is not
++  # supported on Android or Fuchsia. Local file system access is not supported
+   # on Android at all (see https://crbug.com/1011535), whereas
+   # `base::FilePatchWatcher` is not implemented on Fuchsia (see
+   # https://crbug.com/851641)
+diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
+--- a/gpu/config/BUILD.gn
++++ b/gpu/config/BUILD.gn
+@@ -135,9 +135,12 @@
+     "webgpu_blocklist.h",
+   ]
+ 
+-  if (is_fuchsia) {
+-    sources += [ "gpu_info_collector_fuchsia.cc" ]
+-  }
++  if (is_fuchsia) {
++    sources += [ "gpu_info_collector_fuchsia.cc" ]
++  }
++  if (is_alos) {
++    sources += [ "gpu_info_collector_alos.cc" ]
++  }
+ 
+   sources += process_json_outputs
+ 
+diff --git a/services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics.cc b/services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics.cc
+--- a/services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics.cc
++++ b/services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics.cc
+@@ -6,9 +6,23 @@
+ 
+ #include "build/build_config.h"
+ 
+-namespace memory_instrumentation {
+-
+-// static
++namespace memory_instrumentation {
++
++#if BUILDFLAG(IS_ALOS)
++bool OSMetrics::FillOSMemoryDump(base::ProcessHandle handle,
++                                 const MemDumpFlagSet& flags,
++                                 mojom::RawOSMemDump* dump) {
++  // ALOS has no API for current process footprints or mapping enumeration.
++  return false;
++}
++
++std::vector<mojom::VmRegionPtr> OSMetrics::GetProcessMemoryMaps(
++    base::ProcessHandle handle) {
++  return {};
++}
++#endif
++
++// static
+ bool OSMetrics::FillProcessMemoryMaps(base::ProcessHandle handle,
+                                       mojom::MemoryMapOption mmap_option,
+                                       mojom::RawOSMemDump* dump) {
+diff --git a/content/browser/child_process_launcher_helper_alos.cc b/content/browser/child_process_launcher_helper_alos.cc
+new file mode 100644
+--- /dev/null
++++ b/content/browser/child_process_launcher_helper_alos.cc
+@@ -0,0 +1,119 @@
++// Copyright 2026 The ALOS Authors
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include "content/browser/child_process_launcher_helper.h"
++
++#include "base/command_line.h"
++#include "base/logging.h"
++#include "base/path_service.h"
++#include "base/posix/global_descriptors.h"
++#include "content/browser/child_process_launcher.h"
++#include "content/browser/child_process_launcher_helper_posix.h"
++#include "content/public/common/result_codes.h"
++#include "content/public/common/sandboxed_process_launcher_delegate.h"
++#include "sandbox/policy/sandbox_type.h"
++#include "sandbox/policy/switches.h"
++
++namespace content::internal {
++
++std::optional<mojo::NamedPlatformChannel>
++ChildProcessLauncherHelper::CreateNamedPlatformChannelOnLauncherThread() {
++  DCHECK(CurrentlyOnProcessLauncherTaskRunner());
++  return std::nullopt;
++}
++
++void ChildProcessLauncherHelper::BeforeLaunchOnClientThread() {
++  DCHECK(client_task_runner_->RunsTasksInCurrentSequence());
++}
++
++std::unique_ptr<FileMappedForLaunch> ChildProcessLauncherHelper::GetFilesToMap() {
++  return CreateDefaultPosixFilesToMap(
++      child_process_id(), mojo_channel_->remote_endpoint(),
++      file_data_->files_to_preload, GetProcessType(), command_line());
++}
++
++bool ChildProcessLauncherHelper::IsUsingLaunchOptions() {
++  return true;
++}
++
++bool ChildProcessLauncherHelper::BeforeLaunchOnLauncherThread(
++    PosixFileDescriptorInfo& files_to_register,
++    base::LaunchOptions* options) {
++  if (!sandbox::policy::IsUnsandboxedSandboxType(delegate_->GetSandboxType()) &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          sandbox::policy::switches::kNoSandbox)) {
++    LOG(ERROR) << "ALOS cannot launch a sandboxed Chromium process";
++    return false;
++  }
++
++  options->fds_to_remap = files_to_register.GetMappingWithIDAdjustment(
++      base::GlobalDescriptors::kBaseDescriptor);
++  options->environment = delegate_->GetEnvironment();
++  return true;
++}
++
++ChildProcessLauncherHelper::Process
++ChildProcessLauncherHelper::LaunchProcessOnLauncherThread(
++    const base::LaunchOptions* options,
++    std::unique_ptr<FileMappedForLaunch> files_to_register,
++    bool* is_synchronous_launch,
++    int* launch_result) {
++  *is_synchronous_launch = true;
++  Process process;
++  process.process = base::LaunchProcess(*command_line(), *options);
++  *launch_result = process.process.IsValid() ? LAUNCH_RESULT_SUCCESS
++                                              : LAUNCH_RESULT_FAILURE;
++  return process;
++}
++
++void ChildProcessLauncherHelper::AfterLaunchOnLauncherThread(
++    const Process& process,
++    const base::LaunchOptions* options) {
++  file_data_.reset();
++}
++
++ChildProcessTerminationInfo ChildProcessLauncherHelper::GetTerminationInfo(
++    const Process& process,
++    bool known_dead) {
++  ChildProcessTerminationInfo info;
++  info.status = known_dead
++                    ? base::GetKnownDeadTerminationStatus(
++                          process.process.Handle(), &info.exit_code)
++                    : base::GetTerminationStatus(process.process.Handle(),
++                                                 &info.exit_code);
++  return info;
++}
++
++bool ChildProcessLauncherHelper::TerminateProcess(const base::Process& process,
++                                                  int exit_code) {
++  return process.Terminate(exit_code, false);
++}
++
++void ChildProcessLauncherHelper::ForceNormalProcessTerminationSync(
++    Process process) {
++  DCHECK(CurrentlyOnProcessLauncherTaskRunner());
++  process.process.Terminate(RESULT_CODE_NORMAL_EXIT, false);
++  base::EnsureProcessTerminated(std::move(process.process));
++}
++
++void ChildProcessLauncherHelper::SetProcessPriorityOnLauncherThread(
++    base::Process process,
++    base::Process::Priority priority) {
++  DCHECK(CurrentlyOnProcessLauncherTaskRunner());
++  if (process.CanSetPriority()) {
++    process.SetPriority(priority);
++  }
++}
++
++base::File OpenFileToShare(const base::FilePath& path,
++                           base::MemoryMappedFile::Region* region) {
++  base::FilePath assets;
++  if (!base::PathService::Get(base::DIR_ASSETS, &assets)) {
++    return base::File();
++  }
++  *region = base::MemoryMappedFile::Region::kWholeFile;
++  return base::File(assets.Append(path),
++                    base::File::FLAG_OPEN | base::File::FLAG_READ);
++}
++
++}  // namespace content::internal
+diff --git a/gpu/config/gpu_info_collector_alos.cc b/gpu/config/gpu_info_collector_alos.cc
+new file mode 100644
+--- /dev/null
++++ b/gpu/config/gpu_info_collector_alos.cc
+@@ -0,0 +1,17 @@
++// Copyright 2026 The ALOS Authors
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include "gpu/config/gpu_info_collector.h"
++
++namespace gpu {
++
++// The ALOS Ozone backend presents software surfaces and exposes no GL driver.
++bool CollectBasicGraphicsInfo(GPUInfo* gpu_info) {
++  return false;
++}
++
++bool CollectContextGraphicsInfo(GPUInfo* gpu_info) {
++  return false;
++}
++
++}  // namespace gpu

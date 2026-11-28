@@ -1,25 +1,23 @@
 # Port Chromium : etat reel
 
-> Etape intermediaire disponible : un navigateur minimal natif (`/bin/browser`, moteur `alosweb`) affiche deja des pages web sous ALOS, en attendant Chromium. Voir `docs/browser.md`.
+> Le navigateur minimal natif `alosweb` a ete retire. Le lanceur du desktop
+> installe Chromium `content_shell` dans `/bin`.
 
-La cible Chromium complete, Blink et V8 ne sont **pas encore construits,
-lies ni executes sous ALOS**. GN produit un graphe experimental et Ninja
-compile de vrais objets de `//base` et de ses dependances.
-Il n'existe pas de faux `/bin/chromium`, de renderer de remplacement ni de
-backend Ozone pretendument fonctionnel. Le jalon VM est conserve ; le travail
-suivant porte sur les services runtime manquants et l'integration upstream.
+V8 avec JIT et un `content_shell` experimental avec Blink s'executent sous
+ALOS. Le profil monoprocessus a rendu logiciel a affiche Google sous QEMU ;
+il reste incomplet et ne constitue pas un port Chromium acheve.
 
 ## Architecture inspectee
 
 | Surface | Implementation actuelle |
 | --- | --- |
-| Processus | ELF64 statiques, espaces de pages distincts, `fork`, `execve`, `waitpid`. Fork refuse les processus multithreades. Waitpid renvoie encore le statut ALOS brut. |
+| Processus | ELF64 statiques, espaces de pages distincts, `fork` (copy-on-write, thread appelant seul), `execve`, `waitpid`. Waitpid renvoie encore le statut ALOS brut. |
 | VM | Pages physiques PMM, tables x86-64, heap `brk`, mappings framebuffer et objets SHM. Le nouveau gestionnaire de regions ajoute mmap sparse et les protections. |
-| Threads | Preemption Ring 3 effective, FIFO, etat x87/SSE/AVX et FS sauvegarde par thread. Futex prive et pthread de base sont implementes/testes ; pas encore de SMP ou de futex interprocessus. |
-| Fichiers | VFS/Ext2, offsets partages fork/dup, CLOEXEC, lseek/pread/pwrite/ftruncate, fcntl partiel, repertoires et stat. Stdio non bufferise : fopen/fdopen r/w/a/+ et fseek/ftell reels. Offset VFS borne a 32 bits ; advisory locks et positionnement relatif avec pushback wide restent limites. |
-| IPC | Canaux natifs nommes, attente bloquante, transfert d'objets SHM. Ce protocole n'est pas Mojo ; socketpair/sendmsg/SCM_RIGHTS generiques restent a fournir. |
-| GUI | `/bin/gui` est le desktop userland. libgui cree des fenetres, presente des surfaces SHM et recoit des evenements via l'IPC natif. C'est le point d'integration futur d'Ozone, sans X11/Wayland. |
-| Reseau | Pile Ethernet/IPv4/TCP/DNS/DHCP et outils natifs. socket/bind/listen/accept/connect/send/recv, poll, un sous-ensemble epoll, AF_UNIX socketpair/SCM_RIGHTS et getaddrinfo IPv4/DNS sont disponibles ; setsockopt, IPv6 et les sockets Unix nommes restent incomplets. |
+| Threads | Preemption Ring 3 effective, FIFO, etat x87/SSE/AVX et FS sauvegarde par thread. Futex prive et pthread de base sont implementes/testes ; AP executent le code Ring 3 des threads (SMP maitre/esclave : tout le noyau, appels systeme compris, reste sur le BSP ; voir `docs/SMP.md`), pas de futex interprocessus. |
+| Fichiers | VFS/Ext2, offsets partages fork/dup, CLOEXEC, lseek/pread/pwrite/ftruncate, fcntl partiel, repertoires et stat. Stdio non bufferise : fopen/fdopen r/w/a/+ et fseek/ftell reels. Offset VFS borne a 32 bits ; verrous consultatifs fcntl F_GETLK/F_SETLK/F_SETLKW et flock sur fichiers reguliers ; positionnement relatif avec pushback wide limite. |
+| IPC | Canaux natifs nommes, attente bloquante, transfert d'objets SHM ; socketpair AF_UNIX stream anonyme et SCM_RIGHTS sont disponibles. Ce protocole n'est pas Mojo complet : sockets Unix nommees et identifiants du pair restent absents. |
+| GUI | `/bin/gui` est le desktop userland. libgui cree des fenetres, presente des surfaces SHM et recoit des evenements via l'IPC natif. Un backend Ozone ALOS experimental l'utilise sans X11/Wayland. |
+| Reseau | Pile Ethernet/IPv4/TCP/DNS/DHCP et outils natifs. socket/bind/listen/accept/connect/send/recv, poll, un sous-ensemble epoll, AF_UNIX socketpair/SCM_RIGHTS et getaddrinfo IPv4/DNS sont disponibles, ainsi que des sockets UDP AF_INET SOCK_DGRAM natifs (unicast, sans broadcast/multicast) ; setsockopt, IPv6 et les sockets Unix nommes restent incomplets. |
 | Temps/signaux | Horloges monotonic/realtime 64 bits, nanosleep bloquant, echeances de wait queues. Abort/assert terminent tout le processus, y compris les threads CPU-bound ; handlers POSIX de signaux non implementes. |
 | Entropie/devices | getentropy via legacy VirtIO RNG host-backed, avec prerequis de confiance du deploiement et echec ferme sans device. Pas de getrandom ni de devfs `/dev/urandom` ; aucun test de sante cryptographique/profil production etabli. |
 | C++ | Clang Chromium 21 (`bd809ffb`), TLS ELF statique Variant II, init/fini arrays et destructeurs globaux/TLS executes. Archives libc++/libc++abi cibles compilees avec localisation, wide chars et filesystem ; complex-cpp-test valide streams, `std::atomic_ref`, fstream et filesystem sous QEMU `qemu64`/`max`. |
@@ -43,8 +41,9 @@ a la faute de page. Les fonctions libc ne sont pas des wrappers malloc.
 - Mappings d'objets SHM existants, aliases avec offset et references conserves
   apres close. Les pages partagees restent les memes apres fork, meme si le
   parent ne les a jamais touchees.
-- Fork copie les pages privees, y compris les pages residentes PROT_NONE, et
-  clone les reservations non residentes. Exec/exit liberent les backings.
+- Fork partage en copy-on-write les pages privees (y compris PROT_NONE
+  residentes) et clone les reservations non residentes ; seul le thread
+  appelant d'un processus multithreade est duplique. Exec/exit liberent les backings.
 - Fault-in dans les copies kernel/user ; read/write refusent les buffers
   invalides au lieu de faire planter le noyau.
 - Retour syscall 64 bits signe, six arguments, code executable mmap au-dela
@@ -61,11 +60,60 @@ et de la stack. Les hints hors arena sont consultatifs ; un MAP_FIXED hors
 arena ou sur un mapping externe est refuse. Mprotect ne couvre pas encore
 les segments ELF et le heap brk.
 
-MAP_SHARED de fichiers ordinaires renvoie ENOTSUP : le VFS n'a pas encore le
-page cache coherent/writeback requis. Seuls les objets SHM et les mappings
-anonymes partages sont disponibles ; leur backing actuel est eager, limite
-a 16 MiB par objet. MADV_DONTNEED partage est refuse, sans faux succes.
-Pas de swap ni de COW : les pages privees residentes sont copiees au fork.
+MAP_SHARED de fichiers Ext2 ordinaires utilise un page cache partage par
+inode (`src/fs/page_cache.c`, cle mount+inode, refcompte par les zones VM) :
+tous les mappings partages du meme fichier, dans tous les processus, voient
+les memes pages physiques, chargees a la demande via vfs_read. La fin de la
+derniere page est remplie de zeros ; une nouvelle faute sur une page
+entierement au-dela de l'EOF termine le processus (statut 135, equivalent
+SIGBUS). PROT_WRITE (y compris via mprotect) exige un fd O_RDWR, sinon
+EACCES ; O_WRONLY donne EACCES. Les bits D materiels sont recoltes par
+processus a msync, munmap, MADV_DONTNEED, exit/exec ; les pages sales sont
+reecrites par le chemin VFS a msync (MS_SYNC ajoute le flush du peripherique),
+au dernier munmap et a la sortie, sans jamais etendre le fichier. Sans reverse
+map, msync parcourt tous les processus et recolte (puis efface) les bits D de
+chaque region mappant la plage du meme cache : un msync dans B ecrit aussi les
+pages modifiees par un processus A encore vivant. Cette remise a zero hors de
+l'espace actif utilise un effacement atomique du bit D puis
+vmm_tlb_shootdown (IPI vers les AP qui executent cet espace, sans PCID). Une lecture VFS courte au chargement d'une page est
+une erreur de backing (statut 135), comme pour les mappings prives.
+fsync suit le meme chemin : il recolte les bits D de tous les mappers du
+fichier puis reecrit les pages sales avant le flush du peripherique (sans
+tenir file_io_lock pendant la recolte). Une faute MAP_PRIVATE copie la page
+du cache partage si elle est residente (donnees mmap les plus recentes, meme
+non synchronisees), sinon lit le fichier ; la copie est faite une fois a la
+faute et reste ensuite privee (les ecritures partagees ulterieures ne sont
+plus vues, contrairement a Linux avant COW).
+Coherence read/write : write()/pwrite copient dans les pages cachees
+residentes ; read()/pread superposent les pages residentes (donc les ecritures
+mmap non synchronisees). ftruncate/O_TRUNC remettent a zero les octets caches
+au-dela de la nouvelle taille ; une page deja mappee apres troncature reste
+lisible en zeros au lieu de lever SIGBUS. Limites : 64 MiB d'etendue par
+objet, 16384 pages cachees au total, aucune eviction tant que l'objet est
+reference ; l'objet est libere apres le dernier mapping. Verrouillage UP
+seulement (preempt_disable). Les objets SHM et les mappings anonymes partages
+restent eager, limites a 16 MiB par objet. MADV_DONTNEED est accepte sur un
+mapping fichier partage (PTE retirees, pages conservees dans le cache) mais
+reste refuse sur SHM/anonyme partage, sans faux succes.
+Pas de swap. Fork copy-on-write : les frames prives detenus (ELF, brk, pile,
+mmap prives, y compris fichiers MAP_PRIVATE deja copies) recoivent un compteur
+de partage PMM atomique (table 16 bits par PFN, copie de repli si saturee) et
+des PTE en lecture seule portant PAGE_COW/PAGE_COW_RW ; SHM, anonymes
+partages, MAP_SHARED fichier et framebuffer restent partages inscriptibles.
+Une faute d'ecriture (Ring 3, uaccess copy_to_user ou ecriture noyau dans un
+autre espace comme le tid de l'enfant) reutilise le frame si derniere
+reference, sinon copie ; une page non inscriptible (mprotect PROT_READ) ne le
+devient jamais, mprotect sur une page COW ne fait que changer PAGE_COW_RW.
+OOM a la copie : statut 139 en Ring 3, EFAULT cote uaccess, halt pour une
+faute noyau directe. L'invalidation TLB passe par mm_tlb_shootdown()
+(IPI 0xF2 vers les AP dont le CR3 publie correspond, avec acquittement ; le clone rend le parent
+lecture seule puis invalide en fin de parcours). cow-test (suite par
+defaut et runtime) verifie isolation data/bss/pile/heap/anon/fichier prive,
+protections RO/PROT_NONE, regions partagees, read() dans un buffer COW,
+munmap/madvise/mincore, exec, fork multithreade et 200 fork/exit sans fuite
+PMM (0 page). Mesure QEMU qemu64, fork d'un processus a 32 MiB de heap
+touche : 88135 us en moyenne (best 80033) avant COW, 2478 us (best 2216)
+apres ; fleet runtime : 2031 us qemu64, 3304 us max.
 Sur x86-64, ecriture/execution peuvent impliquer la lecture ; pas de
 protection execute-only materielle ici.
 
@@ -585,7 +633,8 @@ lien ou execution Chromium.
 `fgets` a ensuite ete implemente via `fgetc` et son pushback, avec newline
 conservee, terminaison NUL (taille un sans consommer), EOF partiel et erreurs
 de flux. `_SC_NPROCESSORS_CONF` renvoie un pour le kernel configure UP,
-pas un compte CPUID. Les cas sont dans `uname-test` ; le lot
+pas un compte CPUID (etat de l'epoque ; voir `docs/SMP.md` pour le SMP
+actuel, ou ONLN/CONF suivent les CPU en ligne/detectes). Les cas sont dans `uname-test` ; le lot
 `fleet-fgets-vm\serial.log` montre uname/entropie PASS et `vm-suite-complete`.
 Le lot `fleet-max-complex-verified\serial.log` valide egalement le runtime
 fleet max et trois `complex-cpp-test: ALL PASS`, avec entropie et fin de suite.
@@ -616,9 +665,42 @@ troncature avec ownership et modes d'acces, fseek/ftell avec EOF/pushback
 octet, pread/pwrite sans mouvement du curseur partage (y compris O_APPEND),
 et ftruncate/ftruncate64 avec extension sparse zero-fill et reclamation
 des blocs directs/indirects a la reduction. La borne VFS 32 bits remonte
-EOVERFLOW ; F_SETLK/F_GETLK/F_SETLKW restent ENOTSUP. Avec pushback wide
+EOVERFLOW ; F_SETLK/F_GETLK/F_SETLKW renvoyaient alors ENOTSUP (voir
+verrous consultatifs ci-dessous). Avec pushback wide
 en attente, ftell et fseek SEEK_CUR refusent explicitement ENOTSUP ;
 aucune orientation generale de flux n'est ajoutee.
+
+Verrous consultatifs : fcntl F_GETLK/F_SETLK/F_SETLKW implemente des
+verrous d'enregistrement POSIX (struct flock 64 bits, SEEK_SET/CUR/END,
+l_len nul jusqu'a l'infini ou negatif, decoupage et fusion de plages)
+indexes par montage + inode. Le proprietaire est le processus (sa table de
+descripteurs) : les verrous ne sont pas herites par fork, survivent a exec
+et sont liberes a la fermeture de n'importe quel descripteur du meme inode
+par ce processus, donc aussi a la sortie. Un conflit F_SETLK renvoie
+EAGAIN ; F_GETLK rapporte la plage et le pid du verrou en conflit.
+F_SETLKW bloque sur une file d'attente noyau, renvoie EINTR si le thread
+est termine (pas de signaux POSIX) et EDEADLK sur un cycle d'attente entre
+proprietaires (profondeur bornee a 16). flock(2) (LOCK_SH/EX/UN/NB) est
+lie a la description ouverte, partage apres fork/dup, independant des
+verrous fcntl comme sous Linux ; une conversion bloquee abandonne d'abord
+le verrou courant et aucune detection d'interblocage n'est faite.
+flock passe par une commande SYS_FCNTL interne (ALOS_F_FLOCK). Limites :
+fichiers reguliers VFS seulement (EINVAL sinon), 4096 enregistrements et
+64 attentes simultanees au total (ENOLCK au-dela), ni verrous OFD
+(F_OFD_*), ni lockf, ni verrouillage obligatoire. Le test natif
+`lock-test` (fleet) verifie avec fork les conflits, le pid F_GETLK, la
+liberation au close et a la sortie, EAGAIN/EWOULDBLOCK, le reveil d'un
+F_SETLKW au deverrouillage et EDEADLK sur un cycle a deux processus.
+Il couvre aussi flock bloquant (conversion SH->EX reveillee par LOCK_UN,
+attente reveillee par la sortie du detenteur) et 9 rondes de 8 threads
+bloques en F_SETLKW ou flock tues par exit_group : aucun ne revient en
+espace utilisateur, les verrous du processus sont liberes et les 72
+attentes depassant les 64 emplacements prouvent leur recyclage (une fuite
+volontaire d'emplacement fait echouer le test avec ENOLCK). Sans appel
+kill utilisateur, seule la terminaison par exit_group est exercee et
+EINTR n'est pas observable cote utilisateur. Le test passe sous QEMU
+qemu64 (`lock-test: PASS`). LevelDB et SQLite de
+Chromium n'ont pas encore ete revalides avec ces verrous sur disque.
 
 Le lot `mincore-memory-vm\serial.log` du dossier parent termine le runtime
 fleet qemu64 avec `mincore-test: PASS`, `system-info-test: PASS` et
@@ -643,7 +725,7 @@ generique n'est pas fourni.
 `frontier-rights-max-vm\serial.log` passe aussi le runtime fleet sur max
 avec trois executions de complex-cpp-test apres reconstruction de libc++.
 `frontier-rights-no-rng-vm\serial.log` verifie l'echec ENOSYS sans device
-RNG, sans repli faible. Les getters rlimit exposent NOFILE fixe a 32 et
+RNG, sans repli faible. Les getters rlimit exposent NOFILE fixe a 128 et
 DATA sans quota configure ; les setters et priorites POSIX generiques
 restent ENOTSUP. L'API privee de nice agit reellement sur le thread courant,
 sans annoncer de permissions uid/RLIMIT_NICE ni de priority inheritance.
@@ -694,10 +776,25 @@ restent dans le bloc Mac, sans base de groupes native inventee.
 msync valide les mappings mmap et SHM legacy et assure la barriere de
 coherence pour leurs backings en RAM, sans provoquer de faute sur les pages
 consultees. Les changements MAP_PRIVATE ne sont pas ecrits dans le fichier.
-L'invalidation d'une copie privee de fichier retourne ENOTSUP ; les fichiers
-MAP_SHARED, leur page-cache/writeback et la reclamation MADV_FREE ne sont
-toujours pas implementes. `msync-test` verifie ces limites, les trous,
-protections, flags, donnees preservees et absence d'allocation au sync sparse.
+L'invalidation d'une copie privee de fichier retourne ENOTSUP. Pour les
+fichiers MAP_SHARED, msync reecrit les pages sales recoltees dans tous les
+processus qui mappent la plage (MS_INVALIDATE n'a rien a invalider, le cache
+etant l'unique copie) ;
+la reclamation MADV_FREE n'est toujours pas implementee. `msync-test` verifie
+ces limites, les trous, protections, flags, donnees preservees et absence
+d'allocation au sync sparse, ainsi qu'un mapping fichier partage entre parent
+et enfant forke (ecritures mutuelles, pread/pwrite coherents, msync puis
+taille inchangee, MADV_DONTNEED, mincore, statut 135 au-dela de l'EOF,
+persistance apres dernier munmap et reouverture, EACCES en O_RDONLY), une copie
+MAP_PRIVATE partant du cache partage non synchronise, et un detenteur orphelin
+qui garde des pages sales jusqu'a l'arret de la VM pendant que le parent fait
+msync et fsync : `test-vm.ps1 -Fleet` relit ensuite ces fichiers sur l'image
+disque avec debugfs (`ALOS peer msync/fsync disk persistence PASS`). Avant
+correctif, la copie privee voyait l'ancien contenu (sortie 4) et le fichier
+fsync restait inchange sur disque ; apres, `msync-test: PASS` sous fleet
+qemu64 et les deux fichiers sont persistes. Le processus detenteur reste
+endormi dans la VM jusqu'a son arret. mmap-test passe aussi le suite par
+defaut et runtime max.
 Les mappings externes non identifies comme SHM (y compris ELF/MMIO/framebuffer)
 sont refuses avec ENOTSUP : une PTE user presente ne suffit pas a prouver
 qu'un backing est de la RAM synchronisable.
@@ -952,14 +1049,37 @@ SYN sortant natif et un etat SYN_SENT exploite par connect(), avec completion
 par poll/SO_ERROR pour les sockets non bloquants. Ce chemin doit encore etre
 revalide dans la flotte QEMU et ne doit pas etre presente comme fournissant
 des retransmissions/temporisations TCP completes. Le resolver libc getaddrinfo dispose maintenant d'un chemin IPv4 A vers le
-resolver DNS ALOS via un syscall dedie. Le resolver noyau serialise son unique
-requete en vol, bloque sur une wait queue avec delai borne et refait un envoi
-court pour laisser ARP amorcer la route DNS. Les chemins numeriques et
+resolver DNS ALOS via un syscall dedie. Les chemins numeriques et
 localhost restent locaux a la libc. Le mode optionnel test-vm.ps1 -DnsOnly
 execute inet-test --dns contre example.com sans rendre la flotte deterministe
-dependante d'un DNS externe. Cette integration reste a confirmer sous QEMU ;
+dependante d'un DNS externe.
 IPv6, services nommes et resolution inverse POSIX complete restent hors profil.
 
+Sockets UDP natifs : Chromium journalisait `Unknown error 93 mapped to
+net::ERR_FAILED` car `socket(AF_INET, SOCK_DGRAM)` renvoyait
+EPROTONOSUPPORT. Le noyau fournit maintenant des sockets datagrammes
+(`src/net/l4/udp_socket.c`) branches sur la couche UDP existante :
+bind explicite ou ephemere (49152-65535 ; les ports 68 et 12345 du DHCP et
+du resolver noyau restent reserves, EADDRINUSE), connect (pair par defaut,
+filtre de reception, adresse locale choisie sans emettre de paquet, ce qui
+sert au tri d'adresses de Chromium) et deconnexion AF_UNSPEC,
+send/sendto/sendmsg/write(v), recv/recvfrom/recvmsg/read(v) avec adresse
+source, MSG_PEEK/MSG_DONTWAIT/MSG_TRUNC, FIONREAD, getsockname/getpeername,
+blocage sur wait queue, poll et epoll. Les nouvelles operations ABI
+ALOS_SOCKET_SENDTO/RECVFROM portent un `alos_socket_message` a un seul
+vecteur. Limites assumees : file de reception bornee a 16 datagrammes
+(excedent perdu), charge utile maximale 1472 octets (DF, pas de
+fragmentation, EMSGSIZE au-dela), livraison locale limitee a 127/8 et a
+l'adresse de l'interface, broadcast (EACCES), multicast (EOPNOTSUPP) et
+toutes les options setsockopt (ENOPROTOOPT) non pris en charge, pas
+d'erreurs ICMP remontees, echec ARP signale par EHOSTUNREACH apres une
+attente bornee. `udp-test` (flotte deterministe) couvre ces chemins sans
+DNS externe ; `udp-test --dns` (mode -DnsOnly) envoie une requete A a
+10.0.2.3:53. Le 2026-10-02, dans une copie isolee, `udp-test: PASS`,
+`udp-test: DNS PASS` et les suites par defaut, -Runtime et -DnsOnly
+passent sous qemu64 ; dans cet instantane, la flotte s'arretait sur des
+echecs preexistants identiques avec et sans ce changement (base-math-test,
+native-compat-test, unix-socket-test ligne 179, pipe-test EMFILE).
 ### Bindings C++ Mojo generes : premier appel type natif
 
 Le 2026-10-01, `mojo-current-next-vm` revalide le binaire ipcz reconstruit
@@ -1133,9 +1253,9 @@ ALOS, non contournes :
   et `SIGSTKSZ`. ALOS n'a pas de signaux ; il ne faut pas fournir un en-tete
   factice qui pretendrait le contraire.
 - `sysconf(_SC_NPROCESSORS_ONLN)` et `_SC_PHYS_PAGES` non definis
-  (`sys-info.cc`) : seuls `_SC_PAGESIZE` et `_SC_NPROCESSORS_CONF` existent.
-  Une extension reelle renverrait 1 (noyau UP) et la capacite PMM de
-  `SYS_MEMINFO`, avec execution native sous QEMU.
+  (`sys-info.cc`) : seuls `_SC_PAGESIZE` et `_SC_NPROCESSORS_CONF` existaient.
+  (Historique : ces constantes existent desormais ; ONLN/CONF suivent les CPU
+  ordonnances/detectes, voir `docs/SMP.md`.)
 - `fabs`/`copysign` non declares par la libm ALOS (`v8/third_party/glibc`,
   utilise par `V8_USE_LIBM_TRIG_FUNCTIONS`) ; plus largement, V8 exige une
   libm C99 double complete.
@@ -1296,7 +1416,7 @@ minimale, validee par le proprietaire du projet :
   (EACCES). Les regions `MAP_JIT` ne fusionnent pas avec les autres.
 - Plafond par processus : `ALOS_JIT_MAX_BYTES` = 1 Gio de regions `MAP_JIT`
   (reservations PROT_NONE comprises), ENOMEM au-dela. Pas d'heritage par
-  `execve` ; `fork` copie la region comme tout mapping prive.
+  `execve` ; `fork` partage la region en copy-on-write comme tout mapping prive.
 - Chaque creation est journalisee (`KLOG_INFO`, refus de plafond en `WARN`).
 - Impact securite : un processus qui obtient une region `MAP_JIT` peut y
   ecrire puis executer du code arbitraire (c'est le but d'un JIT) ; W^X n'y est
@@ -1543,8 +1663,8 @@ Verifie : suites par defaut et `-Runtime` vertes (`qemu64`).
 Echecs **preexistants** de `-Fleet` (identiques sans ce changement, verifie en
 reconstruisant l'etat precedent) : `base-math-test` (`ldexpl(1, 16384)` sans
 `errno == ERANGE`), `native-compat-test` (`ldexpf` ERANGE, tests 40 et 42),
-`ipc-poll-test` (`poll_one(...)` errno 95). Non traites ici ; ils concernent
-libm/poll, pas le modele de threads.
+`ipc-poll-test` (`poll_one(...)` errno 95). Ils ont ete corriges depuis :
+ces trois tests et la suite `-Runtime -Fleet` passent sous `qemu64` et `max`.
 
 #### Builds Chromium sur ext4 : 3x plus rapides (2026-11-24)
 
@@ -1607,10 +1727,9 @@ sur les sockets TCP (-> `ERR_NOT_IMPLEMENTED`), et `connect()` echouait en
 le noyau resout maintenant l'ARP du prochain saut (bornee a ~1 s, polling) avant le
 SYN, donc le `connect()` non bloquant bloque brievement le temps de l'ARP.
 
-Limites : HTTP en clair, IP litterale (pas de DNS reel via //net : a tester), pas de
-TLS, pas de verification de certificats testee, options socket (TOS, multicast...)
-renvoyant ENOPROTOOPT, pas de retransmission SYN complete, pas de proxy systeme
-ni de detection de changement de reseau. Serveur de test : `python -m http.server`.
+Limites : options socket (TOS, multicast...) renvoyant ENOPROTOOPT, pas de
+retransmission SYN complete, pas de proxy systeme ni de detection de changement
+de reseau. Serveur HTTP de test : `python -m http.server`.
 
 **DNS reel + Internet (meme jour)** : `test-vm.ps1 -V8SmokePath .../net_http_smoke
 -V8Args "http://example.com/"` : `HostResolver` -> `getaddrinfo` ALOS -> DNS du noyau (DHCP
@@ -1618,9 +1737,25 @@ ni de detection de changement de reseau. Serveur de test : `python -m http.serve
 TCP :80, `HTTP/1.1 200 OK` chunked, 577 octets (`<title>Example Domain</title>`),
 `net::OK`. Dependant d'Internet : a ne pas utiliser comme test deterministe.
 
+**HTTPS (QEMU `qemu64`, 2026-11-24)** : le binaire `net_http_smoke` existant
+negocie TLS 1.3 et HTTP/2 (`h2`) pour `https://example.com/`. Le journal NetLog
+confirme le Chrome Root Store (version 23), une chaine valide vers une racine
+connue (`cert_status=0`) et un HTTP 200 (`net::OK`, 577 octets). Avec un serveur
+local presentant un certificat autosigne dont le SAN correspond a `10.0.2.2`,
+la verification ne trouve aucune chaine de confiance. `SSL_CONNECT` renvoie
+`-202` (`ERR_CERT_AUTHORITY_INVALID`) et aucune reponse HTTP n'est livree.
+Le delegate par defaut remonte ensuite `ERR_ABORTED` a `URLRequest`.
+Un essai avec `https://google.fr/` dans le meme QEMU negocie TLS 1.3 et HTTP/2.
+Le journal montre deux redirections successives vers `www.google.fr` puis
+`www.google.com`. La reponse finale est HTTP 200 (`net::OK`, 91 795 octets).
+
+Le marqueur interne `net-http-smoke: PASS` exige le contenu du fichier HTTP
+local (`hello from the ALOS host`). Pour les deux essais HTTPS, utiliser les
+marqueurs ci-dessous et verifier le resultat final dans le journal serie.
+
 #### Blink / content_shell : inventaire des ecarts (2026-11-24)
 
-Etat reel : **Blink n'est pas compile.** Profil `build-chromium.ps1 -Blink`
+Etat initial du profil `build-chromium.ps1 -Blink`
 (`out/alos-blink`, volume ext4, `use_blink=true`, Ozone ALOS, extensions/plugins/
 impression/webrtc/media-ffmpeg/WebGPU/fontconfig coupes). Mesures :
 
@@ -1640,19 +1775,76 @@ impression/webrtc/media-ffmpeg/WebGPU/fontconfig coupes). Mesures :
   - code UI Chromium sans cas ALOS : `gfx::NativeWindow`, `ClipboardFormatType`,
     `ui/gl` (types EGL), `ui/events`, `ui/display`, `ui/base`, `components/signin`,
     `components/trusted_vault`, `ui/webui`, `gpu/config`.
-Les medias et webrtc ne bloquent plus.
+Ces chiffres decrivent le graphe avant la reprise de WTF.
 
-Lecture honnete : le plus gros reste a faire est l'integration graphique/UI
-(ANGLE/SwiftShader ou leur retrait, ports ALOS de `ui/gfx`, `ui/gl`, presse-papiers,
-`NativeWindow`), puis Mojo/IPC, services, `content` mono-processus. Aucun rendu
-Blink n'est demontre ; pas de `content_shell`. Le build est maintenant 3x plus rapide
-(ext4 + ccache), ce qui rend ces iterations raisonnables.
+#### Blink WTF natif et profil Headless (2026-11-24)
+
+- `//third_party/blink/renderer/platform/wtf:wtf` produit l'archive
+  `libblink_platform_wtf.a`. Les dependances de WTF passent par les types de
+  tokens et le tag de presse-papiers, ce qui evite de charger Blink Common
+  et la pile graphique pour ce seul test.
+- `blink_wtf_smoke` est un ELF64 statique ALOS. Sous QEMU `qemu64` et `max`,
+  `blink-wtf-smoke: PASS` valide l'initialisation de WTF et de PartitionAlloc,
+  l'aller-retour UTF-8 avec caracteres multioctets, le rejet d'une sequence
+  UTF-8 tronquee et l'internement de chaines dans un `blink::Vector`.
+  Les bornes de pile viennent de `pthread_getattr_np`. PartitionAlloc utilise
+  `getentropy` avec le VirtIO RNG du banc de test.
+- Le profil `-Blink` selectionne Ozone headless et Aura. Le graphe de
+  `platform` n'embarque plus les binaires d'execution ANGLE EGL/GLES,
+  SwiftShader et le chargeur Vulkan. Il conserve le traducteur de shaders
+  ANGLE et les interfaces GL et Dawn que Chromium reference encore.
+  `libtranslator.a` et `libdawn_wire_static.a` ont ete construites separement
+  pour ALOS. Les deux objets IPC qui serialisent des entiers 64 bits passent
+  aussi la compilation avec le type `long` de l'ABI ALOS. Les objets touches
+  dans Ozone, les services GPU, FLAC, Variations, Signin et Trusted Vault ont
+  ete recompiles separement. Aucun rendu n'a ete execute avec ces objets.
+
+La cible `platform` passe GN. Le checkout ext4 a ete complete avec
+esbuild Linux `0.25.1.chromium.2` (CIPD de DevTools), Node Linux `22.11.0`
+(objet GCS epingle dans `DEPS`), `gpu/webgpu/DAWN_VERSION` a partir de la
+revision de Dawn, et les depots Git epingles pour TensorFlow Lite, cpuinfo,
+pthreadpool, ruy, smhasher, xnnpack, Eigen, gemmlowp et fxdiv. L'image de
+build fournit `gperf` pour les generateurs Blink.
+
+- SQLite produit `libchromium_sqlite3.a`. Sous QEMU `qemu64` et `max`,
+  `sqlite-smoke: PASS` confirme qu'une transaction validee reste lisible
+  et qu'une transaction annulee ne laisse aucune ligne. Le test utilise une
+  base en memoire. La persistance SQLite reste a valider ; les verrous de
+  fichier consultatifs fcntl existent desormais mais n'ont pas ete testes
+  avec SQLite.
+- Les objets de Blink qui selectionnent le gestionnaire de polices compilent
+  pour ALOS. Sous QEMU `qemu64` et `max`, `blink-font-smoke: PASS` valide
+  le chargement par Skia de la police depuis `/fonts`, les glyphes ASCII et
+  accentues, ainsi que les retours de `setjmp` et `longjmp`.
+- Les compilations ciblees des adaptateurs medias, de minizip, de TensorFlow
+  Lite et du backend WebRTC fonde sur `poll` passent. Sur ALOS, le cache
+  disque des delegates TensorFlow Lite reste desactive ; il n'a pas ete
+  revalide depuis l'ajout des verrous, et le
+  throttling CPU de DevTools est indisponible faute de signaux POSIX.
+- La cible `blink_platform_smoke` lie Blink `platform` et ICU dans un
+  executable natif. Sous QEMU `qemu64` et `max`, `blink-platform-smoke: PASS` confirme
+  le chargement de `icudtl.dat` et le reordonnancement visuel d'un paragraphe
+  hebreu et latin. `MemoryMappedFile` utilise `MAP_PRIVATE` en lecture seule.
+  Le test verifie aussi la liberation d'une region de fichier non alignee.
+  Le test indique le dossier d'assets via `PathService`. ALOS ne fournit pas
+  encore le chemin natif de l'executable a Chromium.
+
+Les cibles Blink `platform` et `core` produisent les archives
+`libblink_platform.a` et `libblink_core.a` pour ALOS. Le lien de
+`blink_core_smoke` passe avec la configuration ALOS de libxslt, le backend
+JPEG SIMD ELF, le theme par defaut de Blink et les mappings MIME integres de
+Chromium. DevTools obtient le temps CPU du processus courant via
+`getrusage(RUSAGE_SELF)`. Sous QEMU `qemu64` et `max`, le test valide la
+normalisation des balises et des attributs HTML et le decodage de `&amp;`.
+GN a d'abord genere le graphe de `content_shell` avec le profil headless.
+Le profil fenetre valide ensuite sous QEMU est decrit dans la passation.
 
 ## Passation a Codex (2026-11-24)
 
 Branche : `claude/project-thread-kuvnyf` (PR #7). Lire d'abord `AGENTS.md`, puis cette
-section ; les jalons ci-dessus detaillent chaque preuve. **Aucune compilation n'est en
-cours.** Dernier etat de build : Blink `wtf` (inventaire plus haut).
+section ; les jalons ci-dessus detaillent chaque preuve. Derniers tests
+valides pour Blink : WTF, SQLite en memoire, chargement de police par Skia,
+texte bidirectionnel avec Blink `platform` et tokenizer HTML avec Blink `core`.
 
 ### Etat courant : jalons REUSSIS avec preuve (QEMU `qemu64`)
 
@@ -1665,12 +1857,15 @@ cours.** Dernier etat de build : Blink `wtf` (inventaire plus haut).
 | Skia raster CPU + texte FreeType, presente via virtio-gpu | `skia-raster-smoke: PASS 320x260` + capture QMP |
 | GPU : virtio-gpu 2D, couche multi-pilotes, `SYS_GPU_*`, desktop sur virtio-gpu | `ALOS GPU userland PASS`, `ALOS desktop via virtio-gpu PASS` |
 | `//net` : HTTP local ET Internet reel (DNS ALOS) | `net-http-smoke: PASS` ; `http://example.com/` -> `net::OK`, 200, 577 octets |
+| `//net` : HTTPS et verification des certificats | TLS 1.3 + HTTP/2, Chrome Root Store, `https://example.com/` -> 200 ; certificat autosigne local refuse (`-202`) |
+| Blink WTF, premier sous-ensemble natif | `blink-wtf-smoke: PASS` sous `qemu64` et `max` |
+| SQLite dans le profil Blink, base en memoire | `sqlite-smoke: PASS` sous `qemu64` et `max` |
+| Gestionnaire de polices Skia depuis `/fonts` | `blink-font-smoke: PASS` sous `qemu64` et `max` |
+| Texte bidirectionnel via Blink `platform` et ICU | `blink-platform-smoke: PASS` sous `qemu64` et `max` |
+| Tokenizer HTML de Blink `core` | `blink-core-smoke: PASS` sous `qemu64` et `max` |
+| `content_shell` natif, fenetre ALOS sur virtio-gpu | `first paint https://google.fr -> https://www.google.com` et capture QMP de la page Google en francais |
 | Libc reseau : `getifaddrs`, `if_nametoindex`, `resolv.h`, `gethostname` | `net-info-test: PASS` |
 | Builds sur ext4 | `base:base` 277 s (contre ~848 s) ; 6 s avec ccache chaud |
-
-**Non reussi / non commence** : Blink n'est pas compile (451 echecs de plateforme
-graphique : ANGLE, SwiftShader, vulkan-loader, `ui/gfx`, `ui/gl`, presse-papiers,
-`NativeWindow`), pas de `content_shell`, TLS non teste.
 
 ### Chemins
 
@@ -1685,6 +1880,12 @@ graphique : ANGLE, SwiftShader, vulkan-loader, `ui/gfx`, `ui/gl`, presse-papiers
   `...\work\alos-libcxx-21` ; gn : `...\work\gn-linux-amd64`.
 - Dependances DEPS manquantes : `ports/chromium/scripts/fetch_deps.py` (voir son en-tete ;
   s'execute dans un conteneur `alos-runtime` avec le volume monte sur `/chromium`).
+  Pour `content_shell`, ce script installe aussi `third_party/libdrm/src`,
+  `third_party/libsync/src`, `third_party/dom_distiller_js/dist` et
+  `third_party/depot_tools`. Le profil fenetre execute les hooks de
+  revision GPU et Skia declares dans DEPS. Le paquet GCS
+  `src/third_party/test_fonts/test_fonts` de `DEPS` doit etre extrait a cet
+  emplacement apres verification du SHA-256. `Ahem.ttf` est une entree du build.
 
 ### Commandes EXACTES
 
@@ -1696,14 +1897,127 @@ $U='\\wsl$\docker-desktop\mnt\docker-desktop-disk\data\docker\volumes\alos-chrom
 $B = ".\ports\chromium\scripts\build-chromium.ps1 -ChromiumDirectory '$U' -LibcxxDirectory '$W\alos-libcxx-21' -GnDirectory '$W\gn-linux-amd64' -Ccache"
 ```
 
+Reconstruire les images locales si elles datent d'avant l'ajout de `gperf` :
+
+```powershell
+docker build -t alos-runtime -f ports/chromium/build/Dockerfile.runtime .
+docker build -t alos-runtime-ccache -f ports/chromium/build/Dockerfile.ccache .
+```
+
 Builds (`-KeepGoing` pour lister tous les echecs ; sorties dans `$U\out\alos-*`) :
 
 ```powershell
 Invoke-Expression "$B -Skia"                       # out/alos-skia/skia_raster_smoke
 Invoke-Expression "$B -Net -KeepGoing"             # out/alos-net/net_http_smoke
-Invoke-Expression "$B -Blink -KeepGoing"           # Blink wtf (echoue : voir inventaire)
+Invoke-Expression "$B -Blink -KeepGoing"           # archive Blink WTF
+Invoke-Expression "$B -Blink -Targets alos_native/blink:blink_wtf_smoke"
+Invoke-Expression "$B -Blink -Targets alos_native/blink:sqlite_smoke"
+Invoke-Expression "$B -Blink -Targets alos_native/blink:blink_font_smoke"
+Invoke-Expression "$B -Blink -KeepGoing -Targets third_party/blink/renderer/platform:platform"
+Invoke-Expression "$B -Blink -Targets alos_native/blink:blink_platform_smoke"
+Invoke-Expression "$B -Blink -Targets alos_native/blink:blink_core_smoke"
+Invoke-Expression "$B -Blink -KeepGoing -Targets third_party/blink/renderer/modules:modules"
+Invoke-Expression "$B -BlinkWindow -KeepGoing"      # content_shell, Ozone alos + headless
 Invoke-Expression "$B -V8Probe"                    # v8_libbase seulement
 ```
+
+Les profils `-Blink` et `-BlinkWindow` partagent `out/alos-blink` et se
+lancent successivement. Le profil fenetre ajoute le backend Ozone `alos`.
+Viz dessine sur une surface Skia logicielle et transmet un instantane de
+l'image au thread UI. Seul ce thread copie les pixels dans la fenetre et
+appelle `gui_present`, conformement au contrat de `libgui`.
+Le profil se passe de Crashpad, du zygote Linux, du banc de tests web et du
+snapshot de contexte Blink. Le snapshot de
+demarrage V8 reste actif pour creer les contextes JavaScript a l'execution.
+Le binaire `content_shell`
+cherche `icudtl.dat`, `content_shell.pak` et les snapshots V8 externes
+dans `/share/chromium` sur ALOS. Son profil utilise
+`$HOME/.config/content_shell`, avec le repertoire temporaire comme repli si
+`HOME` est absent (`TMPDIR` ou `/tmp`).
+Le profil produit un ELF ALOS statique x86-64. Le lien inclut les deux objets
+compiler-rt requis par WebAudio, extraits du Clang epingle et verifies sans
+symboles externes. Le premier essai QEMU a charge le binaire depuis le disque
+Ext2 de test et a atteint l'initialisation de la liste GPU. Cette liste
+identifie desormais ALOS comme une plateforme distincte.
+La protection contre le suivi par rebond reste active et conserve son etat
+en memoire pour la session. Les nouveaux verrous et mappings partages de
+fichiers n'ont pas encore ete revalides avec le WAL SQLite de Chromium.
+Le 25 novembre 2026, le profil fenetre en mode monoprocessus et rendu
+logiciel a affiche la page d'accueil francaise de Google dans le bureau
+ALOS sous QEMU `qemu64`. Le journal confirme la navigation de
+`https://google.fr/` vers `https://www.google.com/`, et le scanout montre
+le logo, la barre de recherche et le pied de page France.
+Le moteur V8 reserve son CodeRange via Gin et PartitionAlloc, avec
+`MAP_JIT` borne a la reservation explicitement demandee. Le noyau expose
+128 descripteurs par processus pour la charge du navigateur.
+La boucle UI surveille le descripteur IPC de `libgui` via `poll`.
+Le test natif `ipc-poll-test` valide le reveil sur message et l'integration
+avec `epoll`.
+
+Au demarrage, le chargement du segment ELF de 221 Mo mobilise le noyau et
+le disque IDE emule. Le chargeur lit par morceaux de 64 Kio. Pour chaque
+lecture, Ext2 reutilise la table de blocs indirects et groupe les secteurs
+d'un bloc dans une commande ATA. Le disque de test du navigateur utilise
+des blocs Ext2 de 4 Kio.
+Sur ce PC avec QEMU TCG et le meme disque de test, le temps entre la
+demande d'execution de `content_shell` et la creation de son thread principal
+est passe d'environ 112 s a 45 s. Le temps d'affichage de la page depend
+aussi du reseau et du rendu logiciel. La suite native `-Runtime -Cpu qemu64`
+passe avec le dernier noyau.
+
+Le profil ALOS selectionne le cache disque Simple de Chromium par defaut
+et conserve Shared Dictionary et les bases protobuf LevelDB en memoire
+pour la session. Les verrous et mappings partages de fichiers existent
+desormais, mais les anciens backends n'ont pas ete revalides avec eux. Deux
+demarrages consecutifs sur le meme disque de test QEMU TCG a 1280 x 800 ont affiche
+Google et reutilise l'index Simple GPUCache sans les erreurs de backend
+ciblees. Les hits du cache HTTP et la persistance des cookies restent a
+valider. Le second demarrage a rencontre un timeout ATA avant le rendu.
+
+Le patch `chromium-alos-runtime-platform-branches.patch` ajoute des branches
+ALOS explicites :
+- `BeingDebugged()` retourne `false`, faute d'interface ptrace ;
+- le nombre de coeurs efficaces vaut 0, faute de coeurs hybrides ;
+- un `NetworkChangeNotifier` ALOS rapporte `CONNECTION_UNKNOWN`, sans
+  notification ni service de configuration DNS. La resolution passe par
+  `getaddrinfo` ;
+- les metadonnees EV Chromium sont actives, comme sous Linux ;
+- les sockets client ne demandent pas `SO_KEEPALIVE`. La pile TCP native n'a
+  pas de minuteur keepalive et repond honnetement `ENOPROTOOPT`.
+
+`chromium-alos-process-title-groups.patch` tronque le titre de processus a
+`ALOS_PROCESS_TITLE_MAX` (31 octets) au lieu d'echouer en `ENAMETOOLONG`.
+
+Le 25 novembre 2026, sous QEMU `qemu64`, le binaire reconstruit a atteint
+le premier rendu de `https://google.fr/`. Les messages de
+`sys_info_posix.cc`, `network_change_notifier.cc`, `ev_root_ca_metadata.cc`,
+`set_process_title.cc` et `tcp_socket_posix.cc` (SO_KEEPALIVE) n'apparaissent
+plus dans le journal.
+
+Des essais du binaire precedent se sont arretes apres la navigation sur
+`DCHECK failed: font_platform_data` dans `font_cache_skia.cc:211`, notamment
+un essai WHPX a quatre CPU. Le patch de polices actuel ajoute un dernier
+repli vers la famille par defaut de Skia ; il doit encore etre valide dans un
+nouveau binaire complet. Une execution reussie du precedent binaire ne
+demontre pas que le probleme intermittent a disparu.
+
+`Cannot start http server for devtools` persiste. Le serveur DevTools ecoute
+sur `127.0.0.1`. Or `setsockopt(SO_REUSEADDR)` retourne `ENOPROTOOPT`, et le
+`bind` natif refuse toute adresse autre que l'IP de l'interface : il n'y a
+pas de loopback.
+
+Le processus navigateur lance encore son renderer en interne. Le passage au renderer
+externe requiert un lancement avec transfert de descripteurs depuis le
+navigateur multithreade : `base::LaunchProcess` repose sur `fork` ; ALOS
+duplique desormais le seul thread appelant (fork COW), sans que ce lancement
+externe ait encore ete valide.
+
+Le banc QEMU installe les ressources et une police dans son disque de test,
+lance le desktop puis le shell, et conserve `serial.log` et `gpu.ppm`.
+La capture doit confirmer le contenu de la fenetre apres le marqueur de
+premier rendu emis par Chromium. Le marqueur indique l'origine demandee
+et l'origine finale. Pour `https://google.fr/`, le banc accepte le domaine
+francais et la redirection Google observee vers `https://www.google.com`.
 
 Les executables V8 (`v8_hello_world`, `v8_shell`) et les smokes `v8_runloop_smoke` /
 `threadpool_smoke` sont dans `out/alos-v8full` et `out/alos-runloop` (profils construits
@@ -1719,12 +2033,259 @@ correspondent aux sources) :
 .\ports\chromium\scripts\test-gpu.ps1                             # virtio-gpu 2D (capture QMP)
 .\ports\chromium\scripts\test-vm.ps1 -GpuTest                     # API userland GPU
 .\ports\chromium\scripts\test-vm.ps1 -DesktopGpuTest              # bureau complet sur virtio-gpu
+.\ports\chromium\scripts\test-vm.ps1 -DesktopInputTest            # clics et clavier PS/2 via QMP
+.\ports\chromium\scripts\test-vm.ps1 -ContentShellPath "$U\out\alos-blink\content_shell"
+.\ports\chromium\scripts\test-vm.ps1 -ContentShellPath "$U\out\alos-blink\content_shell" -MeasureBoot -Smp 4
 .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-v8full\v8_hello_world" -BaseSmokeOnly
+.\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-blink\blink_wtf_smoke" -V8Marker "blink-wtf-smoke: PASS" -BaseSmokeOnly -Cpu qemu64
+.\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-blink\sqlite_smoke" -V8Marker "sqlite-smoke: PASS" -BaseSmokeOnly -Cpu qemu64
+.\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-blink\blink_font_smoke" -V8Marker "blink-font-smoke: PASS" -BaseSmokeOnly -Cpu qemu64 -ImageFile "src\userland\gui\fonts\system_font.ttf=/fonts/system_font.ttf"
+.\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-blink\blink_platform_smoke" -V8Marker "blink-platform-smoke: PASS" -BaseSmokeOnly -Cpu qemu64 -ImageFile "$U\out\alos-blink\icudtl.dat=/icudtl.dat"
+.\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-blink\blink_core_smoke" -V8Marker "blink-core-smoke: PASS" -BaseSmokeOnly -Cpu qemu64
 .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-v8full\v8_shell" -V8Script ports\chromium\tests\v8-jit-stress.js -V8Marker "v8-jit-stress: PASS" -BaseSmokeOnly
 .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-runloop\v8_runloop_smoke" -V8Marker "v8-runloop-smoke: PASS" -BaseSmokeOnly
 .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-runloop\threadpool_smoke" -V8Marker "threadpool-smoke: PASS" -BaseSmokeOnly
 .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-skia\skia_raster_smoke" -V8Marker "skia-raster-smoke: PASS" -V8Gpu -BaseSmokeOnly -ImageFile "src\userland\gui\fonts\system_font.ttf=/fonts/system_font.ttf"
+.\ports\chromium\scripts\test-vm.ps1 -SkipBuild -Accel whpx           # WHPX ; aussi test-gpu.ps1 / run.ps1 -Accel
 ```
+
+`-MeasureBoot` exige un `content_shell` reconstruit avec les patchs de
+journalisation et un desktop reconstruit depuis les sources courantes. Il
+enregistre `boot-timings.json` dans le repertoire de sortie : temps mural hote
+depuis le lancement de QEMU, initialisation du noyau et du bureau, lancement
+de Chromium jusqu'au debut de la navigation, puis navigation jusqu'au commit
+et au premier rendu non vide, ainsi que l'evenement `onload` du document
+principal. Il contient aussi `load_peak_rss_kib`, le pic de pages residentes du
+processus Chromium releve par `getrusage(RUSAGE_SELF)` dans le callback de fin
+de chargement du document principal. Il compte les pages partagees et exclut
+la memoire du noyau : ce n'est pas une consommation physique exclusive ni la
+RAM du processus hote QEMU. Le rapport distingue les CPU demandes de ceux qui
+ordonnancent les threads utilisateur au demarrage, et indique les origines
+demandee et finale sans chemin ni parametres. Les marqueurs serie sont releves
+toutes les 100 ms ; la latence de
+l'hote et de la sortie serie ajoute de l'incertitude. Le premier rendu peut
+preceder `onload`, et celui-ci ne garantit pas la fin des chargements
+dynamiques. Une mesure incomplete signale les marqueurs manquants. Le lanceur
+du test conserve un rapport partiel si seuls `onload` et/ou le pic RSS au
+chargement manquent, puis echoue explicitement. Il attend volontairement trois
+secondes entre le lancement du bureau et celui de Chromium.
+
+Mesures provisoires du 25 novembre 2026 avec QEMU 11.1, WHPX, `qemu64`,
+1 Gio de RAM, l'ancien binaire Chromium et une seule execution par
+configuration (redirection `google.fr` vers `www.google.com`) :
+
+| Mesure | 1 CPU utilisateur | 4 CPU utilisateur |
+| --- | ---: | ---: |
+| Entree noyau -> verification du script de demarrage | 18,49 s | 18,87 s |
+| Lancement du bureau -> premiere image | 0,22 s | 0,25 s |
+| Lancement de Chromium -> premier rendu Google | 50,21 s | 37,32 s |
+| Lancement de QEMU -> premier rendu Google | 77,42 s | 65,21 s |
+| RSS au sondage apres le premier rendu | 264,94 Mio | 243,09 Mio |
+| Pic RSS au meme sondage | 266,11 Mio | 243,09 Mio |
+
+La sonde GDB a lu les compteurs du noyau environ une seconde apres le premier
+rendu. Ce sont des pages residentes par processus, incluant les pages
+partagees ; le cout du noyau est exclu. L'ancien binaire ne fournit ni debut
+de navigation ni `onload` : l'intervalle Chromium -> rendu inclut donc
+initialisation et chargement et ne mesure pas ce dernier isolement. Ces
+echantillons uniques ne suffisent pas a generaliser l'effet du SMP ; reseau,
+chargements dynamiques et charge de l'hote peuvent varier.
+
+La lecture de configuration du controleur 8042 est maintenant protegee contre
+l'IRQ clavier ; l'IRQ souris reste masquee jusqu'a la fin des commandes et
+leurs reponses ne consomment pas les octets du clavier. Les erreurs et
+delais d'attente sont explicites. Une seconde mesure, avec cette correction,
+le meme ancien binaire Chromium et la compilation Chromium suspendue, donne :
+
+| Mesure murale, une execution par configuration | 1 CPU | 4 CPU |
+| --- | ---: | ---: |
+| Entree noyau -> verification du script de demarrage | 0,78 s | 0,87 s |
+| Lancement du bureau -> premiere image | 0,22 s | 0,34 s |
+| Lancement de Chromium -> commit de navigation | 18,16 s | 20,32 s |
+| Lancement de Chromium -> premier rendu Google | 56,18 s | 42,91 s |
+| Observation de creation du journal serie -> premier rendu | 65,34 s | 52,54 s |
+
+Ces nouveaux temps ne sont pas un releve de RAM ; les RSS ci-dessus restent
+ceux des executions precedant la correction 8042. Les marqueurs sont scrutes
+toutes les 100 ms et l'origine du dernier intervalle est l'observation du
+fichier serie, pas exactement le lancement de QEMU. Le premier rendu ne
+garantit pas la fin du chargement. La comparaison de ces deux essais ne
+constitue pas un benchmark statistique du SMP.
+
+Le `content_shell` reconstruit avec les patchs de mesure (debut de
+navigation, `onload`, pic RSS) et `chromium-alos-gfx-font-fallback.patch`
+(implementation Skia de `gfx::GetFallbackFont(s)` pour ALOS, absente au lien
+final) s'arretait d'abord apres la resolution DNS avec `stack-protector:
+stack corruption detected` (sortie 134). `__stack_chk_fail` affiche maintenant
+l'adresse de retour de la fonction fautive ; elle a designe
+`icu_74::LocaleCacheKey<SharedDateFormatSymbols>::createObject`, dont le
+tampon de pile `char type[256]` est rempli par `uprv_strncpy`. Le `strncpy` de
+la libc ALOS ecrivait `n + 1` octets quand la source etait plus courte que `n`
+(le NUL copie ne decrementait pas `n` avant le remplissage) et `strncat`
+ecrivait son NUL un octet trop loin dans le meme cas. Les deux sont corriges
+et couverts par `libc-common-test`. Mesures du 25 novembre 2026 avec ce
+binaire, QEMU 11.1, WHPX, `qemu64`, 1 Gio de RAM et une seule execution par
+configuration (`google.fr` -> `www.google.com`) :
+
+| Mesure murale | 1 CPU | 4 CPU |
+| --- | ---: | ---: |
+| Entree noyau -> verification du script de demarrage | 0,76 s | 1,26 s |
+| Lancement du bureau -> premiere image | 0,25 s | 0,22 s |
+| Lancement de Chromium -> debut de navigation | 6,33 s | 7,23 s |
+| Debut de navigation -> premier rendu Google | 40,62 s | 55,21 s |
+| Debut de navigation -> `onload` du document principal | 116,39 s | 132,01 s |
+| Pic RSS du processus Chromium a la fin du chargement | 274,27 Mio | 273,32 Mio |
+
+Avec un seul echantillon, 4 CPU ne sont pas plus rapides : le renderer est
+mono-processus et chaque entree noyau des AP est encore servie par le BSP.
+Le reseau reel et la charge de l'hote ajoutent de la variabilite.
+
+Le lancement depuis le desktop est desormais asynchrone visuellement. Les ELF
+statiques dont un `PT_LOAD` depasse 16 Mio sont enregistres comme mappings
+prives et charges a la demande, par lots initialement limités à huit pages
+(32 Kio). L'ancien chargeur eager
+lisait les 221,7 Mio de `content_shell` dans `execve`, ce qui gelait le
+compositeur pendant la lecture. Le TLS est egalement fault-in avant sa copie.
+Le desktop ouvre immediatement une fenetre "lancement..." puis la remplace
+lorsque Chromium etablit sa connexion GUI.
+
+La page de demarrage du lanceur est `file:///share/chromium-home.html`, sans
+dependance reseau ; un champ et un lien permettent ensuite d'ouvrir Google.
+Mesure du 25 novembre 2026, QEMU 11.1, WHPX, `qemu64`, 2 CPU, 1 Gio :
+
+| Mesure murale | Nouveau lancement |
+| --- | ---: |
+| `execve` vers debut de navigation Chromium | 3,54 s |
+| Debut de navigation vers premier rendu | 17,91 s |
+| Debut de navigation vers `onload` local | 15,58 s |
+| Pic RSS a la fin du chargement local | 105,41 Mio |
+
+Cette mesure unique ne couvre pas le rendement reseau de Google. Dans la
+navigation Google precedente, la partie reseau/rendu reste nettement plus
+lente ; le gain ici evite le blocage du bureau et rend l'application visible
+immediatement. `-Runtime -Cpu qemu64 -Smp 2 -Accel whpx` passe apres ce
+chargement a la demande et les nouvelles invalidations TLB.
+
+Optimisations materielles et SMP du 25 novembre 2026 : IOAPIC + timer LAPIC
+1000 Hz sur le BSP (`src/arch/x86_64/apic.c`, zero decrochage PIC sous WHPX),
+`syscall`/`sysretq` per-CPU dans le noyau et la libc (avec `content_shell`
+relie), cache de blocs Ext2 LRU write-back en RAM (`src/fs/block_cache.c`,
+4096 blocs / 16 Mio max, flush avant `ata_flush`), `-Cpu max` (AVX/XSAVE) et
+`-Smp 4` par defaut dans `run.ps1`, verrous SMP (PMM, kheap, futex, VM/VMM,
+per-CPU) et execution directe sur les AP des syscalls non bloquants et fautes
+de page anonymes. Mesures du 25 novembre 2026, QEMU 11.1, WHPX, `max`, 4 CPU,
+1 Gio (une execution par page) :
+
+| Mesure murale (4 CPU, `-Cpu max`, WHPX) | Page locale (`chromium-home.html`) | Google (`google.fr` -> `www.google.com`) |
+| --- | ---: | ---: |
+| Entree noyau -> script de demarrage | 0,86 s | 0,98 s |
+| Lancement du bureau -> premiere image | 0,23 s | 0,11 s |
+| `execve` Chromium -> debut de navigation | 3,43 s | 3,37 s |
+| Debut de navigation -> premier rendu | 12,50 s | 29,13 s |
+| Debut de navigation -> `onload` | 10,07 s | 69,60 s |
+| Pic RSS a la fin du chargement | 105,25 Mio | 161,36 Mio |
+
+Validations associees : suite par defaut (`-Cpu max -Smp 4 -Accel whpx`),
+`-Runtime` (`-Cpu max -Smp 4 -Accel whpx` et `-Cpu qemu64 -Smp 2 -Accel tcg`),
+`-DesktopInputTest -Cpu max -Smp 4 -Accel whpx` : tous PASS (`smp-test` confirme
+les syscalls et fautes anonymes executes directement sur AP).
+
+Le lancement interactif via `run-debug.ps1` essaie WHPX puis TCG avec
+`-Accel auto` et quatre vCPU. Les paramètres `-Accel tcg` et `-Smp` permettent
+de reprendre la configuration du journal précédent. Chromium garde son
+renderer dans le même processus. Les nouveaux threads peuvent démarrer
+directement sur un AP après leur rattachement au processus. Voir [SMP](SMP.md).
+
+Les connexions TCP natives sortantes allouent une fenêtre de réception de
+32 Kio, avec un MSS annoncé de 1460 octets pour les SYN natifs. La réception
+copie le tampon circulaire par plages et réveille les lecteurs à l'arrivée
+des premières données ou d'une fin de flux. Un compteur TCP préserve la
+notification epoll en mode edge-triggered si le tampon se remplit à nouveau
+entre deux scans.
+
+Le relevé interactif du 26 novembre à quatre vCPU et avec `-Accel auto`
+indique 11,43 s entre navigation et premier rendu de la page locale.
+Sur jw.org, les marqueurs indiquent 12,30 s avant le commit et 159,38 s
+entre le commit et le premier rendu. Le renderer a été déclaré non
+répondant dans cet intervalle. Le journal suit le mode demandé par le
+lanceur et ne précise pas l'accélérateur effectivement sélectionné.
+
+Après ce relevé, le pilote VirtIO-net remplit la file RX exposée par le
+périphérique jusqu'à 256 buffers de 2 Kio. Le journal indique le nombre de
+descripteurs et de buffers disponibles au démarrage. Le premier constat
+d'une file entièrement consommée avant drainage est journalisé séparément.
+Les connexions TCP sortantes gardent les données arrivées dans le
+désordre dans leur fenêtre de 32 Kio, avec un bitmap de 4 Kio par
+connexion. L'ACK et la livraison à Chromium avancent quand les octets
+manquants arrivent. Le BSP continue de traiter les E/S réseau. La
+retransmission locale complète reste à implémenter.
+
+Le relevé suivant montre 256 descripteurs et 256 buffers RX fournis.
+Le chargement de jw.org affiche un premier rendu après 119,59 s, dont
+24,16 s avant le commit et 95,43 s après. Une création Ext2 apparaît en
+deux lignes séparées de 6,17 s. Le code émet ces lignes après la mise à
+jour de l'inode et du répertoire. Ce délai ne mesure donc pas ces écritures.
+
+Les créations et suppressions Ext2 sont ensuite passées à un seul
+message de niveau debug. Lors d'un sync Ext2, les messages
+`Slow block writeback` et `Slow ATA cache flush` signalent chaque étape
+qui prend au moins 100 ms. Le pilote ATA réutilise l'état confirmé par
+le dernier flush réussi tant qu'aucune commande d'écriture n'a été tentée.
+
+Dans le relevé suivant, jw.org atteint son premier rendu en 108,98 s,
+dont 15,81 s avant le commit et 93,17 s après. Aucun des deux messages de
+sync lente n'apparaît pendant ce chargement. Le résolveur a rejeté une
+réponse proche de la relance de 250 ms, après avoir changé d'identifiant.
+La relance réutilise désormais l'identifiant de la requête en cours.
+Après réception des octets manquants, TCP journalise les trous de
+réception qui ont duré au moins 250 ms.
+
+Le résolveur accepte maintenant jusqu'à 16 noms distincts en vol sur le
+BSP. Les demandes A identiques partagent une transaction et sa file
+d'attente, avec une échéance par appelant. Le cache de 64 entrées expire
+selon le TTL et le délai de relance s'ajuste entre 100 et 1 000 ms selon
+les réponses sans retransmission. La réception vérifie le serveur, les
+ports, l'identifiant, la question et le propriétaire des enregistrements.
+`getaddrinfo` expose toujours une adresse IPv4 par nom. Ces choix reprennent
+le partage de transactions de [systemd-resolved](https://github.com/systemd/systemd/blob/main/src/resolve/resolved-dns-scope.c#L1079),
+le regroupement des questions de [mDNSResponder](https://github.com/apple-oss-distributions/mDNSResponder/blob/main/mDNSCore/mDNS.c#L12028)
+et les délais adaptatifs du [client DNS Windows](https://learn.microsoft.com/en-us/windows-server/networking/dns/queries-lookups#dns-query-adaptive-time-out).
+
+Pour les grands ELF chargés à la demande, une faute qui prolonge la lecture
+précédente passe à un lot de 32 pages (128 Kio). Une lecture spéculative
+courte ou une allocation de tampon trop grande revient à la seule page
+demandée. Le lancement et la navigation vers la page locale restent deux
+jalons distincts. Le DNS concurrent et la lecture anticipée n'ont pas
+été compilés ni exécutés.
+
+Le relevé suivant montre un premier lancement arrêté par un défaut
+d'instruction au RIP `0x00400000`, avec une adresse de faute à zéro.
+Au second lancement, le premier rendu local arrive après 24,57 s et
+celui de jw.org après 160,03 s, dont 32,35 s avant le commit. La
+préparation d'`execve` rendait auparavant le thread temporaire éligible
+sur les AP avant le transfert de son image. Cette image reste désormais
+privée jusqu'à son installation dans le thread appelant et sa page
+d'entrée est chargée sur le BSP. La correction reste à valider en VM.
+
+Acceleration QEMU (`-Accel tcg|whpx|auto`, defaut `tcg`) dans `test-vm.ps1`,
+`test-gpu.ps1` et `run.ps1` : `whpx` ajoute `-accel whpx` (irqchip noyau WHPX par defaut),
+`auto` ajoute `-accel whpx -accel tcg` (repli natif de QEMU si WHPX ne s'initialise pas).
+Avertissement QEMU 11.1 inoffensif : `Ignoring request for interrupt vector 0`.
+Observe le 2026-11-25 (QEMU 11.1.0, `-SkipBuild`, duree murale du script) :
+
+- suite par defaut `qemu64` : PASS `tcg` 17-27 s, PASS `whpx` 47 s (3 executions),
+  PASS `auto` 57 s ; `whpx,kernel-irqchip=off` PASS 58 s ; `whpx -Cpu max` PASS 132 s ;
+- `test-gpu.ps1` : PASS en `tcg` et `whpx` (5 s chacun) ; `run.ps1 run -Accel whpx|auto`
+  demarre jusqu'au DHCP ;
+- `-Runtime` : PASS `tcg` 53 s ; en `whpx`, timeout a 180 s puis, avec
+  `-TimeoutSeconds 600`, FAIL `pthread-test` ligne 129 (delta memoire des threads detaches
+  apres une grace de 20 ms, reaper ralenti par la journalisation serie), ~190 s.
+
+Ces mesures historiques precedent l'activation du DMA ATA ; elles ne
+representent pas necessairement les performances actuelles. WHPX accelerait
+le calcul (compteur multithread ~10 s contre ~44 s en TCG), mais chaque
+acces port E/S (ATA PIO, octet serie COM1) est une sortie VM couteuse : le montage/lecture
+disque et les ~2,4 Mo de journal serie dominaient ces suites.
 
 Test `//net` : lancer un serveur HTTP sur l'hote dans un dossier contenant `hello.txt`
 (texte : `hello from the ALOS host`), puis le smoke (10.0.2.2 = l'hote vu de QEMU user-net) :
@@ -1733,6 +2294,18 @@ Test `//net` : lancer un serveur HTTP sur l'hote dans un dossier contenant `hell
 python -I -m http.server 8123 --bind 127.0.0.1 --directory <dossier>
 .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-net\net_http_smoke" -V8Marker "net-http-smoke: PASS" -BaseSmokeOnly
 .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-net\net_http_smoke" -V8Args "http://example.com/" -V8Marker "net-http-smoke: url=" -BaseSmokeOnly
+```
+
+HTTPS public et refus d'une autorite inconnue sur un serveur TLS local :
+
+```powershell
+.\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-net\net_http_smoke" -V8Args 'https://example.com/' -V8Marker 'url=https://example.com/ error=0 (net::OK) status=200' -BaseSmokeOnly -Cpu qemu64
+docker run --rm -d --name alos-tls-fixture -p 127.0.0.1:18123:8443 alos-runtime sh -c 'openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/key.pem -out /tmp/cert.pem -days 2 -subj /CN=10.0.2.2 -addext subjectAltName=IP:10.0.2.2 -addext basicConstraints=critical,CA:FALSE && exec openssl s_server -accept 8443 -cert /tmp/cert.pem -key /tmp/key.pem -www'
+try {
+    .\ports\chromium\scripts\test-vm.ps1 -SkipBuild -V8SmokePath "$U\out\alos-net\net_http_smoke" -V8Args 'https://10.0.2.2:18123/' -V8Marker 'SSL_CONNECT phase=2 {"net_error":-202}' -BaseSmokeOnly -Cpu qemu64
+} finally {
+    docker stop alos-tls-fixture
+}
 ```
 
 ### Pieges connus
@@ -1757,22 +2330,15 @@ python -I -m http.server 8123 --bind 127.0.0.1 --directory <dossier>
 - **GN** charge les dependances de TOUTES les cibles d'un BUILD (tests compris) : d'ou le
   patch `chromium-alos-skip-test-targets` (`test()` = `group` vide). Patchs idempotents
   (`git apply --reverse --check`), listes dans `build-chromium.ps1`.
-- **Echecs `-Fleet` preexistants** (`base-math-test`, `native-compat-test` ldexp ERANGE,
-  `ipc-poll-test` errno 95) : non lies aux travaux recents (verifie par reconstruction).
+- **Echecs numeriques historiques** (`base-math-test`, `native-compat-test`
+  ldexp ERANGE) : corriges et revalides dans la suite `-Runtime -Fleet`.
 - Options socket (TOS, multicast...) : constantes presentes, `setsockopt` -> ENOPROTOOPT ;
   `connect()` non bloquant bloque ~ le temps de l'ARP (borne ~1 s) ; `getpeereid` -> ENOTSUP.
 
 ### Prochaines etapes, dans l'ordre
 
-1. **TLS et verification de certificats** dans `//net` : HTTPS (BoringSSL + Chrome Root Store
-   seul, patch `chromium-alos-net-trust-store`) vers un serveur de test local puis Internet ;
-   horloge reelle, `getentropy`, pas de magasin systeme. Smoke `net_http_smoke` avec `https://`.
-2. **Blink headless** : retirer ANGLE/SwiftShader/Vulkan du graphe (rendu logiciel Skia
-   seul) ; ajouter ALOS aux gates de `ui/gfx`, `ui/gl` (types EGL), presse-papiers,
-   `gfx::NativeWindow`, `ui/events`, `ui/display`, `components/signin`, `trusted_vault`,
-   `ui/webui`, `gpu/config` (plateforme Ozone `alos`, `ports/chromium/ozone`) ; puis compiler
-   `wtf` -> `platform` -> `core` -> `modules` avec `-Blink -KeepGoing`.
-3. **content_shell mono-processus** (`--single-process --no-sandbox`) dans une fenetre
-   `libgui` (surface via `SYS_GPU_MAP` ou SHM du desktop) : Mojo/IPC, services, `content`.
-4. **Skia GPU / virgl** (ensuite) : virtio-gpu 3D + Mesa, ou SwiftShader/ANGLE logiciels ;
+1. **SMP et COW** : renforcer les tests concurrents, mesurer Chromium et
+   conserver la serialisation des services noyau tant que ceux-ci ne sont pas
+   reentrants.
+2. **Skia GPU / virgl** : virtio-gpu 3D + Mesa, ou SwiftShader/ANGLE logiciels ;
    pilotes reels via `src/drivers/gpu` (`docs/DRIVERS.md` section 13).

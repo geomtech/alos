@@ -37,6 +37,13 @@
 #define F_RDLCK 0
 #define F_WRLCK 1
 #define F_UNLCK 2
+/* Commande interne : flock(2) passe par SYS_FCNTL avec une operation LOCK_*. */
+#define ALOS_F_FLOCK 1024
+
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
 
 #define SEEK_SET 0
 #define SEEK_CUR 1

@@ -4,13 +4,16 @@
 #include "../fs/pipe.h"
 #include "../fs/vfs.h"
 #include "../mm/kheap.h"
+#include "../mm/vm.h"
 #include "../include/errno.h"
 
 int64_t posix_fsync(int fd) {
     process_t* process = process_current();
     if (!process) return -ESRCH;
     open_file_description_t* d = file_table_acquire(process->fd_table, fd);
-    int result = file_description_sync(d);
+    /* Pages MAP_SHARED sales de tous les mappers d'abord, puis flush disque. */
+    int result = vm_sync_file(d);
+    if (!result) result = file_description_sync(d);
     file_description_release(d);
     return result;
 }
@@ -60,15 +63,7 @@ int64_t posix_pipe2(int* output, int flags) {
 static int path_operation(const char* path, int mode, int directory) {
     char* paths = kmalloc(2 * VFS_MAX_PATH);
     if (!paths) return -ENOMEM;
-    int error = 0;
-    size_t length;
-    for (length = 0; length < VFS_MAX_PATH; length++) {
-        if (!path || copy_from_user(paths + length, path + length, 1)) {
-            error = -EFAULT; break;
-        }
-        if (!paths[length]) break;
-    }
-    if (!error && length == VFS_MAX_PATH) error = -ENAMETOOLONG;
+    int error = copy_string_from_user(paths, path, VFS_MAX_PATH);
     if (!error && !paths[0]) error = -ENOENT;
     const char* absolute = paths;
     if (!error && paths[0] != '/') {

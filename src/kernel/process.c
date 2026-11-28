@@ -88,14 +88,29 @@ void process_note_resident_pages(process_t *proc, int64_t delta) {
     return;
   }
   if (delta > 0) {
-    proc->resident_pages += (uint64_t)delta;
-    if (proc->resident_pages > proc->peak_resident_pages) {
-      proc->peak_resident_pages = proc->resident_pages;
+    uint64_t current = __atomic_add_fetch(&proc->resident_pages,
+                                          (uint64_t)delta, __ATOMIC_RELAXED);
+    uint64_t peak =
+        __atomic_load_n(&proc->peak_resident_pages, __ATOMIC_RELAXED);
+    while (current > peak) {
+      if (__atomic_compare_exchange_n(&proc->peak_resident_pages, &peak,
+                                      current, false, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+        break;
+      }
     }
   } else {
     uint64_t decrease = (uint64_t)(-delta);
-    proc->resident_pages = decrease > proc->resident_pages
-        ? 0 : proc->resident_pages - decrease;
+    uint64_t current =
+        __atomic_load_n(&proc->resident_pages, __ATOMIC_RELAXED);
+    for (;;) {
+      uint64_t next = (decrease > current) ? 0 : (current - decrease);
+      if (__atomic_compare_exchange_n(&proc->resident_pages, &current, next,
+                                      false, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+        break;
+      }
+    }
   }
 }
 
@@ -103,12 +118,13 @@ void process_set_resident_pages(process_t *proc, uint64_t pages) {
   if (proc == NULL) {
     return;
   }
-  proc->resident_pages = pages;
-  proc->peak_resident_pages = pages;
+  __atomic_store_n(&proc->resident_pages, pages, __ATOMIC_RELAXED);
+  __atomic_store_n(&proc->peak_resident_pages, pages, __ATOMIC_RELAXED);
 }
 
 uint64_t process_peak_resident_pages(process_t *proc) {
-  return proc ? proc->peak_resident_pages : 0;
+  return proc ? __atomic_load_n(&proc->peak_resident_pages, __ATOMIC_RELAXED)
+              : 0;
 }
 
 uint64_t process_cpu_time_ms(process_t *proc) {
@@ -849,8 +865,9 @@ static int process_initial_stack(process_t *proc, int argc, char **argv,
   return result;
 }
 
-static process_t *process_spawn_environment(const char *filename, int argc,
-                                            char **argv, int envc, char **envp) {
+/* Construit une image privée. Seul process_spawn rend son thread exécutable. */
+static process_t *process_prepare_image(const char *filename, int argc,
+                                        char **argv, int envc, char **envp) {
   if (argc < 0 || argc > EXEC_VECTOR_MAX || envc < 0 || envc > EXEC_VECTOR_MAX ||
       (argc && !argv) || (envc && !envp)) return NULL;
   if (!multitasking_enabled) {
@@ -983,6 +1000,16 @@ static process_t *process_spawn_environment(const char *filename, int argc,
   /* Charger le fichier ELF */
   elf_load_result_t elf_result;
   int err = elf_load_file(filename, proc, &elf_result);
+  if (err == ELF_OK && !vmm_get_phys_addr(dir, elf_result.entry_point)) {
+    /* Préparer le premier fetch sur le BSP, avant de rendre l'image visible.
+     * Le reste d'un PT_LOAD différé continue d'être chargé à la demande. */
+    const uint64_t user_instruction_fault = (1u << 2) | (1u << 4);
+    if (vm_handle_fault(proc, elf_result.entry_point, user_instruction_fault) !=
+        VM_FAULT_HANDLED) {
+      KLOG_ERROR("EXEC", "Unable to fault in the ELF entry point");
+      err = ELF_ERR_FILE;
+    }
+  }
   if (err != ELF_OK) {
     KLOG_ERROR("EXEC", "Failed to load ELF file");
     console_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
@@ -990,6 +1017,7 @@ static process_t *process_spawn_environment(const char *filename, int argc,
     console_put_dec(err);
     console_puts(")\n");
     console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+    vm_cleanup(proc);
     vmm_free_directory((page_directory_t *)proc->pml4);
     kfree(kernel_stack);
     kfree(proc);
@@ -1016,6 +1044,7 @@ static process_t *process_spawn_environment(const char *filename, int argc,
         console_set_color(VGA_COLOR_LIGHT_RED, VGA_COLOR_BLACK);
         console_puts("Error: Failed to allocate user stack (phys memory)\n");
         console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
+        vm_cleanup(proc);
         vmm_free_directory((page_directory_t *)proc->pml4);
         kfree(kernel_stack);
         kfree(proc);
@@ -1030,6 +1059,7 @@ static process_t *process_spawn_environment(const char *filename, int argc,
         console_puts("Error: Failed to map user stack page\n");
         console_set_color(VGA_COLOR_WHITE, VGA_COLOR_BLACK);
         pmm_free_block(page_virt);
+        vm_cleanup(proc);
         vmm_free_directory((page_directory_t *)proc->pml4);
         kfree(kernel_stack);
         kfree(proc);
@@ -1046,6 +1076,7 @@ static process_t *process_spawn_environment(const char *filename, int argc,
   uint64_t user_rsp;
   if (process_initial_stack(proc, argc, argv, envc, envp, &user_rsp) != 0) {
     KLOG_ERROR("EXEC", "Failed to initialize bounded argv/envp stack");
+    vm_cleanup(proc);
     vmm_free_directory((page_directory_t *)proc->pml4);
     kfree(kernel_stack);
     kfree(proc);
@@ -1081,6 +1112,7 @@ static process_t *process_spawn_environment(const char *filename, int argc,
   if (main_thread == NULL) {
     KLOG_ERROR("EXEC", "Failed to create user thread!");
     file_table_destroy(proc->fd_table);
+    vm_cleanup(proc);
     vmm_free_directory((page_directory_t *)proc->pml4);
     kfree(kernel_stack);
     kfree(proc);
@@ -1093,11 +1125,6 @@ static process_t *process_spawn_environment(const char *filename, int argc,
 
   /* Ne pas libérer kernel_stack ici, il appartient au thread */
   proc->stack_base = NULL;
-
-  process_link(current_process, proc);
-
-  KLOG_INFO_DEC("EXEC", "Process created with PID: ", proc->pid);
-  KLOG_INFO_DEC("EXEC", "Main thread TID: ", main_thread->tid);
 
   return proc;
 }
@@ -1118,13 +1145,22 @@ int process_execute(const char *filename) {
 }
 
 process_t *process_spawn(const char *filename, int argc, char **argv) {
-  return process_spawn_environment(filename, argc, argv, 0, NULL);
+  process_t *proc = process_prepare_image(filename, argc, argv, 0, NULL);
+  if (!proc) return NULL;
+
+  process_link(current_process, proc);
+  KLOG_INFO_DEC("EXEC", "Process created with PID: ", proc->pid);
+  KLOG_INFO_DEC("EXEC", "Main thread TID: ", proc->main_thread->tid);
+  scheduler_enqueue_user(proc->main_thread);
+  return proc;
 }
 
 int process_fork(const interrupt_frame_t *frame) {
   process_t *parent = process_current();
+  /* POSIX : seul le thread appelant est duplique dans l'enfant ; les autres
+   * threads n'y existent pas (leurs piles/TLS restent de simples mappings). */
   if (parent == NULL || parent == idle_process || frame == NULL ||
-      parent->thread_count != 1 || parent->pml4 == NULL) {
+      parent->pml4 == NULL) {
     return -1;
   }
 
@@ -1195,6 +1231,7 @@ int process_fork(const interrupt_frame_t *frame) {
   process_link(parent, child);
 
   KLOG_INFO_DEC("PROC", "Forked child PID: ", child->pid);
+  scheduler_enqueue_user(thread);
   return (int)child->pid;
 }
 
@@ -1249,8 +1286,8 @@ int process_execve(interrupt_frame_t *frame, const char *filename,
     copy->argv[1] = NULL;
     argc = 1;
   }
-  process_t *image = process_spawn_environment(copy->filename, argc, copy->argv,
-                                               envc, copy->envp);
+  process_t *image = process_prepare_image(copy->filename, argc, copy->argv,
+                                          envc, copy->envp);
   kfree(copy);
   if (image == NULL || image->main_thread == NULL || image->pml4 == NULL) {
     return -1;
@@ -1261,11 +1298,6 @@ int process_execve(interrupt_frame_t *frame, const char *filename,
       *(interrupt_frame_t *)(uintptr_t)image_thread->rsp;
   page_directory_t *old_dir = (page_directory_t *)proc->pml4;
   page_directory_t *new_dir = (page_directory_t *)image->pml4;
-
-  scheduler_dequeue(image_thread);
-  uint64_t flags = process_lock();
-  process_unlink(image);
-  process_unlock(flags);
 
   file_table_destroy(image->fd_table);
   vm_cleanup(proc);
@@ -1745,7 +1777,13 @@ void process_kill_tree(process_t *proc) {
   process_kill(proc);
 }
 
-process_t *process_current(void) { return current_process; }
+process_t *process_current(void) {
+  thread_t *t = thread_current();
+  if (t != NULL) {
+    return t->owner ? t->owner : idle_process;
+  }
+  return current_process;
+}
 
 bool process_is_zombie(process_t *proc) {
   return proc && proc->state == PROCESS_STATE_ZOMBIE;

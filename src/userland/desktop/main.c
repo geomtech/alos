@@ -107,6 +107,9 @@ static void handle_message(desktop_client_t *client,
     response.header.request_id = wire.header.request_id;
     response.header.window_id = window->id;
     (void)send_wire(client, &response);
+    if (window->focused) {
+      (void)desktop_send_event(window, GUI_EVENT_FOCUS, 0, 0, 0, 0, 0);
+    }
     break;
   }
 
@@ -144,6 +147,7 @@ static void handle_message(desktop_client_t *client,
     window->surface_width = wire.body.surface.width;
     window->surface_height = wire.body.surface.height;
     window->surface_stride = wire.body.surface.stride;
+    window->surface_presented = false;
     desktop_mark_dirty();
     (void)desktop_send_event(window, GUI_EVENT_PAINT, 0, 0, 0, 0, 0);
     break;
@@ -156,7 +160,8 @@ static void handle_message(desktop_client_t *client,
       send_error(client, wire.header.request_id, -11);
       return;
     }
-    desktop_mark_dirty();
+    window->surface_presented = true;
+    desktop_present_window_rect(window, wire.body.present.damage);
     break;
 
   case GUI_MSG_DESTROY_WINDOW:
@@ -260,10 +265,18 @@ static void process_input(void) {
 
 static void reap_children(void) {
   if (g_desktop.child_count == 0) return;
+  static uint32_t poll_divider = 0;
+  if ((++poll_divider & 31U) != 0) return;
   int status;
   for (;;) {
     pid_t child = waitpid(-1, &status, WNOHANG);
     if (child > 0) {
+      for (int i = 0; i < DESKTOP_MAX_WINDOWS; i++) {
+        if (g_desktop.windows[i].used &&
+            g_desktop.windows[i].owner_pid == child) {
+          desktop_destroy_window(&g_desktop.windows[i]);
+        }
+      }
       g_desktop.child_count--;
       if (g_desktop.child_count == 0) break;
       continue;
@@ -327,6 +340,7 @@ int main(int argc, char **argv) {
   g_desktop.mouse_y = (int32_t)framebuffer.height / 2;
   desktop_mark_dirty();
   desktop_render();
+  printf("gui: initial frame submitted\n");
 
   for (;;) {
     process_input();

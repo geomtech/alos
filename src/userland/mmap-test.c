@@ -209,8 +209,13 @@ static int file_test(void) {
   CHECK(p[0] == expected && p[1] == next);
   fd = open("/config/startup.sh", O_RDONLY);
   CHECK(fd >= 0);
-  CHECK(mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED &&
-        errno == ENOTSUP);
+  CHECK(mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) ==
+        MAP_FAILED && errno == EACCES);
+  unsigned char *shared_view = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0);
+  CHECK(shared_view != MAP_FAILED && shared_view[0] == expected);
+  CHECK(mprotect(shared_view, PAGE, PROT_READ | PROT_WRITE) == -1 &&
+        errno == EACCES);
+  CHECK(munmap(shared_view, PAGE) == 0);
   CHECK(mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE, fd, 1) == MAP_FAILED &&
         errno == EINVAL);
   CHECK(close(fd) == 0);

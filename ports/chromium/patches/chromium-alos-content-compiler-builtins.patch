@@ -1,0 +1,27 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -814,9 +814,20 @@
+       ldflags = [ "/STACK:0x800000" ]
+     }
+ 
+-    if (is_win) {
+-      data_deps +=
+-          [ "//third_party/crashpad/crashpad/handler:crashpad_handler" ]
++    if (is_alos) {
++      libs = [ "//alos_native/alos_compiler_rt.a" ]
++      inputs = libs + [
++        "/alos/src/userland/libc/crt0.o",
++        "/alos/src/userland/libc/libc.a",
++        "/alos/src/userland/libm/libm.a",
++        "/libcxx/lib/libc++.a",
++        "/libcxx/lib/libc++abi.a",
++      ]
++    }
++
++    if (is_win) {
++      data_deps +=
++          [ "//third_party/crashpad/crashpad/handler:crashpad_handler" ]
+     } else if (is_linux || is_chromeos) {
+       data_deps += [ "//components/crash/core/app:chrome_crashpad_handler" ]
+     }

@@ -44,14 +44,20 @@ ssize_t recv(int fd, void *b, size_t n, int flags) {
 }
 ssize_t sendto(int fd, const void *b, size_t n, int flags,
                 const struct sockaddr *a, socklen_t len) {
-    (void)len;
-    if (a) { errno = EOPNOTSUPP; return -1; }
-    return send(fd,b,n,flags);
+    if (!a) return send(fd,b,n,flags);
+    struct alos_iovec v = { (void *)b, n };
+    struct alos_socket_message m = { (void *)a, len, &v, 1, NULL, 0, 0 };
+    return call(ALOS_SOCKET_SENDTO,fd,(long)&m,flags,0,0);
 }
 ssize_t recvfrom(int fd, void *b, size_t n, int flags,
                   struct sockaddr *a, socklen_t *len) {
-    if (a && getpeername(fd,a,len)) return -1;
-    return recv(fd,b,n,flags);
+    if (!a) return recv(fd,b,n,flags);
+    if (!len) { errno = EFAULT; return -1; }
+    struct alos_iovec v = { b, n };
+    struct alos_socket_message m = { a, *len, &v, 1, NULL, 0, 0 };
+    long r = call(ALOS_SOCKET_RECVFROM,fd,(long)&m,flags,0,0);
+    if (r >= 0) *len = m.name_length;
+    return r;
 }
 ssize_t sendmsg(int fd, const struct msghdr *m, int flags) {
     typedef char message_size_check[

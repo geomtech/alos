@@ -19,13 +19,20 @@ source_set("alos") {
 
   defines = [ "OZONE_IMPLEMENTATION" ]
   include_dirs = [ "/alos/src/userland/libgui/include" ]
-  inputs = [ "/alos/src/userland/libgui/libgui.a" ]
-  ldflags = [ "/alos/src/userland/libgui/libgui.a" ]
+  libs = [ "/alos/src/userland/libgui/libgui.a" ]
 
   deps = [
     "//base",
     "//skia",
+    "//ui/base/cursor",
+    "//ui/base/ime",
+    "//ui/events",
+    "//ui/events/ozone/layout",
+    "//ui/events/platform",
     "//ui/gfx/geometry",
+    "//ui/ozone:ozone_base",
+    "//ui/ozone/common",
+    "//ui/platform_window",
   ]
 }
 

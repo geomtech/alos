@@ -17,6 +17,8 @@ extern exception_handler
 extern irq_handler
 extern syscall_dispatcher
 extern timer_handler_preempt
+extern scheduler_finish_switch
+extern smp_bsp_syscall_exit
 
 ; ============================================
 ; GDT/IDT/TSS Flush Routines
@@ -268,6 +270,8 @@ irq0:
     ; RAX contains the new RSP (pointing to a saved context)
     ; The new stack has the same layout as our current stack
     mov rsp, rax
+    ; Publie le thread préempté pour les AP (pile quittée)
+    call scheduler_finish_switch
     
 .no_preempt:
     POP_ALL
@@ -307,70 +311,108 @@ isr128:
 ; ============================================
 ; SYSCALL Entry Point (fast syscalls)
 ; ============================================
-; Used when SYSCALL instruction is executed
+; Used when SYSCALL instruction is executed on the BSP.
 ; RCX = return RIP, R11 = return RFLAGS
 ; RAX = syscall number, RDI/RSI/RDX/R10/R8/R9 = arguments
+; SFMASK clears IF, TF, DF, AC, NT, IOPL -> enters with IF=0 (matching int 0x80).
+; KERNEL_GS_BASE holds &cpus[0] and GS_BASE holds 0 throughout kernel C code:
+; swapgs is only active across the 5 instructions that swap RSP and push user RSP.
+
+CPU_SYSCALL_KRSP_OFF equ 48
+CPU_SYSCALL_URSP_OFF equ 56
+GDT_USER_DATA_SEL    equ 0x1B
+GDT_USER_CODE_SEL    equ 0x23
 
 global syscall_entry
 syscall_entry:
-    ; Swap to kernel GS (contains per-CPU data)
     swapgs
-    
-    ; Save user RSP and load kernel RSP
-    ; For now, we use a simple approach with a fixed kernel stack
-    ; In a real implementation, this would use per-CPU data
-    mov [rel user_rsp], rsp
-    mov rsp, [rel kernel_rsp]
-    
-    ; Build a fake interrupt frame for consistency
-    push qword 0x1B         ; User SS (will be ignored, but for consistency)
-    push qword [rel user_rsp] ; User RSP
-    push r11                ; RFLAGS (saved in R11 by SYSCALL)
-    push qword 0x23         ; User CS (will be ignored)
-    push rcx                ; Return RIP (saved in RCX by SYSCALL)
-    push qword 0            ; Error code (dummy)
-    push qword 0x80         ; Interrupt number (syscall)
-    
+    mov [gs:CPU_SYSCALL_URSP_OFF], rsp
+    mov rsp, [gs:CPU_SYSCALL_KRSP_OFF]
+
+    ; Build interrupt_frame_t / syscall_regs_t on the current thread's kernel stack
+    push qword GDT_USER_DATA_SEL            ; User SS (0x1B)
+    push qword [gs:CPU_SYSCALL_URSP_OFF]    ; User RSP
+    swapgs                                  ; Restore KERNEL_GS_BASE = &cpus[0] immediately
+    push r11                                ; User RFLAGS
+    push qword GDT_USER_CODE_SEL            ; User CS (0x23)
+    push rcx                                ; User RIP
+    push qword 0                            ; Error code (dummy)
+    push qword 0x80                         ; Interrupt number (syscall)
+
     PUSH_ALL
-    
+
     ; Call syscall_dispatcher(frame)
     mov rdi, rsp
     call syscall_dispatcher
-    
+
+    ; Affinité excluant le BSP : céder le thread à un AP
+    mov rdi, rsp
+    call smp_bsp_syscall_exit
+    test rax, rax
+    jz .check_sysret
+    mov rsp, rax
+    call scheduler_finish_switch
+    jmp .iret_return
+
+.check_sysret:
+    ; Interdire les interruptions avant d'inspecter/restaurer la pile user
+    cli
+
+    ; Vérifier que RIP est une adresse canonique Ring 3 (< 0x0000800000000000)
+    mov rcx, [rsp + 136]                    ; frame->rip
+    mov r11, rcx
+    sar r11, 47
+    test r11, r11
+    jnz .iret_return
+
+    ; Si execve ou une modification de frame a changé RIP (rcx != rip), utiliser iretq
+    cmp rcx, [rsp + 104]                    ; frame->rcx
+    jne .iret_return
+
+    ; Vérifier CS == 0x23 et SS == 0x1B
+    cmp qword [rsp + 144], GDT_USER_CODE_SEL
+    jne .iret_return
+    cmp qword [rsp + 168], GDT_USER_DATA_SEL
+    jne .iret_return
+
+    ; Vérifier RFLAGS : pas de TF (0x100) ni RF (0x10000), et IF (0x200) actif
+    mov r11, [rsp + 152]                    ; frame->rflags
+    test r11, 0x10100
+    jnz .iret_return
+    test r11, 0x200
+    jz .iret_return
+    or r11, 0x002                           ; Bit réservé 1 toujours à 1
+
+    ; Chemin rapide SYSRETQ : restaurer tous les registres sauf RCX/R11/RSP
+    pop r15                                 ; +0
+    pop r14                                 ; +8
+    pop r13                                 ; +16
+    pop r12                                 ; +24
+    add rsp, 8                              ; skip r11 (+32)
+    pop r10                                 ; +40
+    pop r9                                  ; +48
+    pop r8                                  ; +56
+    pop rdi                                 ; +64
+    pop rsi                                 ; +72
+    pop rbp                                 ; +80
+    pop rbx                                 ; +88
+    pop rdx                                 ; +96
+    add rsp, 8                              ; skip rcx (+104)
+    pop rax                                 ; +112 (résultat syscall)
+    ; RSP pointe sur +120 (int_no) ; frame->rsp est à +160 => [rsp + 40]
+    mov rsp, [rsp + 40]
+    o64 sysret
+
+.iret_return:
     POP_ALL
-    add rsp, 16             ; Remove error_code and int_no
-    
-    ; Restore for SYSRET
-    ; Stack now: [RIP] [CS] [RFLAGS] [RSP] [SS]
-    pop rcx                 ; Return RIP -> RCX
-    add rsp, 8              ; Skip CS
-    pop r11                 ; RFLAGS -> R11
-    ; Stack now: [RSP] [SS]
-    
-    ; NOTE: Cannot use "pop rsp" because it increments the NEW rsp value!
-    ; Use a temporary register instead
-    mov r10, [rsp]          ; Load user RSP into r10 (r10 is caller-saved, safe to use)
-    add rsp, 16             ; Skip RSP and SS on kernel stack
-    
-    ; Swap back to user GS (must be done while still on kernel stack)
-    swapgs
-    
-    ; Now restore user RSP and return
-    mov rsp, r10            ; Restore user RSP
-    sysretq
+    add rsp, 16
+    iretq
 
-section .data
-align 16
-user_rsp: dq 0
-kernel_rsp: dq 0            ; Will be set during initialization
-
-section .text
-
-; void syscall_set_kernel_stack(uint64_t rsp)
+; void syscall_set_kernel_stack(uint64_t rsp) - conservé pour compatibilité
+extern smp_bsp_set_kernel_rsp
 global syscall_set_kernel_stack
 syscall_set_kernel_stack:
-    mov [rel kernel_rsp], rdi
-    ret
+    jmp smp_bsp_set_kernel_rsp
 
 ; ============================================
 ; INT 0x80 syscall handler (legacy compatibility)
@@ -413,6 +455,15 @@ syscall_handler_asm:
     mov rdi, rsp
     call syscall_dispatcher
     
+    ; Affinité excluant le BSP : céder le thread à un AP
+    mov rdi, rsp
+    call smp_bsp_syscall_exit
+    test rax, rax
+    jz .restore
+    mov rsp, rax
+    call scheduler_finish_switch
+
+.restore:
     ; Restore registers
     pop r15
     pop r14
@@ -463,10 +514,10 @@ irq11_handler:
     call pcnet_irq_handler
     call virtio_net_irq_handler
     
-    ; Send EOI to PIC
-    mov al, 0x20
-    out 0xA0, al        ; Slave PIC
-    out 0x20, al        ; Master PIC
+    ; Envoyer EOI au LAPIC si l'IOAPIC est actif, sinon au PIC 8259
+    extern irq_send_eoi
+    mov rdi, 11
+    call irq_send_eoi
     
     pop r11
     pop r10

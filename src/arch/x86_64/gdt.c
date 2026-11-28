@@ -1,12 +1,13 @@
 /* src/arch/x86_64/gdt.c - Global Descriptor Table for x86-64 */
 #include "gdt.h"
+#include "smp.h"
 #include "../../kernel/klog.h"
 
 /* ========================================
  * Static Data
  * ======================================== */
 
-/* GDT entries - 7 entries (including 16-byte TSS) */
+/* GDT entries - null, 4 segments, then one 16-byte TSS per CPU */
 static struct gdt_entry gdt[GDT_ENTRIES] __attribute__((aligned(16)));
 
 /* GDT pointer */
@@ -132,6 +133,7 @@ void gdt_init(void)
     
     /* Load TSS */
     tss_flush(GDT_TSS);
+    smp_bsp_set_kernel_rsp(tss.rsp0);
     
     KLOG_INFO("GDT", "GDT initialized");
     KLOG_INFO_HEX("GDT", "GDT base: ", gdtr.base);
@@ -141,9 +143,25 @@ void gdt_init(void)
 void tss_set_rsp0(uint64_t rsp0)
 {
     tss.rsp0 = rsp0;
+    smp_bsp_set_kernel_rsp(rsp0);
 }
 
 struct tss* tss_get(void)
 {
     return &tss;
+}
+
+uint16_t gdt_install_cpu_tss(uint32_t cpu, struct tss *cpu_tss)
+{
+    if (cpu == 0 || cpu >= GDT_MAX_CPUS || cpu_tss == NULL) {
+        return 0;
+    }
+    gdt_set_tss(5 + 2 * (int)cpu, (uint64_t)cpu_tss, sizeof(struct tss) - 1);
+    return (uint16_t)(GDT_TSS + 16 * cpu);
+}
+
+void gdt_load_cpu(uint16_t tss_selector)
+{
+    gdt_flush((uint64_t)&gdtr);
+    tss_flush(tss_selector);
 }

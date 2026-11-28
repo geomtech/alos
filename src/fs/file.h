@@ -15,12 +15,13 @@ struct wait_queue;
 struct vfs_node;
 struct unix_socket;
 struct epoll_set;
+struct udp_socket;
 
 /* ========================================
  * Constantes
  * ======================================== */
 
-#define MAX_FD              32      /* Maximum file descriptors per process */
+#define MAX_FD              128     /* Maximum file descriptors per process */
 #define FD_STDIN            0       /* Standard input */
 #define FD_STDOUT           1       /* Standard output */
 #define FD_STDERR           2       /* Standard error */
@@ -38,7 +39,8 @@ typedef enum {
     FILE_TYPE_IPC,
     FILE_TYPE_SHM,
     FILE_TYPE_UNIX_SOCKET,
-    FILE_TYPE_EPOLL
+    FILE_TYPE_EPOLL,
+    FILE_TYPE_UDP_SOCKET        /* Socket AF_INET/SOCK_DGRAM natif */
 } file_type_t;
 
 /* ========================================
@@ -61,6 +63,7 @@ typedef struct open_file_description {
         struct shm_object* shm_object;
         struct unix_socket* unix_socket;
         struct epoll_set* epoll_set;
+        struct udp_socket* udp_socket;
     };
     
     volatile int ref_count;     /* Descriptor-table references */
@@ -93,6 +96,9 @@ int file_table_open_mode(file_descriptor_t table[MAX_FD], const char* path,
 int file_table_open_at_mode(file_descriptor_t table[MAX_FD], struct vfs_node* anchor,
                             const char* path, uint32_t flags, uint32_t mode);
 int file_description_sync(open_file_description_t* description);
+/* Verrou global des E/S VFS ; ne pas le prendre depuis un page fault. */
+int file_io_lock_acquire(void);
+void file_io_lock_release(void);
 int file_statvfs_path(const char *path, struct statvfs *information);
 int file_description_set_times(open_file_description_t *description,
                                 uint32_t atime, uint32_t mtime, uint32_t ctime);
@@ -112,6 +118,7 @@ int64_t file_description_pwrite_user(open_file_description_t*, const void*, uint
 int file_description_resize(open_file_description_t*, int64_t length);
 int64_t file_description_seek(open_file_description_t* description,
                               int64_t offset, int whence);
+int file_description_size(open_file_description_t* description, int64_t* size);
 int file_description_readdir_user(open_file_description_t* description,
                                   void* output);
 open_file_description_t* file_table_get(file_descriptor_t table[MAX_FD],

@@ -71,8 +71,15 @@ void _exit(int status) {
 
 long sysconf(int name) {
   if (name == _SC_PAGESIZE) return 4096;
-  /* Le noyau configure exactement un CPU ; le SMP n'est pas implemente. */
-  if (name == _SC_NPROCESSORS_CONF || name == _SC_NPROCESSORS_ONLN) return 1;
+  /* ONLN : CPU executant des threads utilisateur ; CONF : CPU detectes. */
+  if (name == _SC_NPROCESSORS_CONF || name == _SC_NPROCESSORS_ONLN) {
+    long n = syscall2(SYS_SCHED_CPU, name == _SC_NPROCESSORS_ONLN ? 0 : 1, 0);
+    if (n <= 0) {
+      errno = n < 0 ? (int)-n : EIO;
+      return -1;
+    }
+    return n;
+  }
   if (name == _SC_PHYS_PAGES) {
     /* Capacite RAM utilisable geree par le PMM au boot, pas l'adresse max. */
     alos_system_info_t info;

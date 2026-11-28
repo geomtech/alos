@@ -6,6 +6,8 @@
 #include "../mm/kheap.h"
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
+#include "../mm/vm.h"
+#include "../include/mman.h"
 #include "console.h"
 #include "klog.h"
 
@@ -189,6 +191,28 @@ int elf_load_file(const char *filename, process_t *proc,
 
     KLOG_INFO_DEC("ELF", "  Pages needed: ", num_pages);
 
+    if (proc != NULL && phdr->p_filesz >= 16 * 1024 * 1024) {
+      int prot = PROT_READ;
+      if (phdr->p_flags & PF_W) prot |= PROT_WRITE;
+      if (phdr->p_flags & PF_X) prot |= PROT_EXEC;
+      if (vm_map_image_file(proc, filename, phdr->p_vaddr, phdr->p_memsz,
+                            phdr->p_offset, phdr->p_filesz, prot) != 0) {
+        KLOG_ERROR("ELF", "Failed to register demand-paged segment");
+        kfree(phdrs);
+        vfs_close(file);
+        return ELF_ERR_MEMORY;
+      }
+      KLOG_INFO("ELF", "  Demand-paged load");
+      if (result != NULL) {
+        if (phdr->p_vaddr < result->base_addr)
+          result->base_addr = phdr->p_vaddr;
+        if (phdr->p_vaddr + phdr->p_memsz > result->top_addr)
+          result->top_addr = phdr->p_vaddr + phdr->p_memsz;
+        result->num_segments++;
+      }
+      continue;
+    }
+
     /* Allouer et mapper les pages */
     for (uint64_t page = 0; page < num_pages; page++) {
       uint64_t virt_addr = vaddr_start + (page * PAGE_SIZE);
@@ -230,10 +254,9 @@ int elf_load_file(const char *filename, process_t *proc,
     }
 
     /* Copier les données du fichier vers la mémoire */
-    /* Copier les données du fichier vers la mémoire */
     if (phdr->p_filesz > 0) {
-/* Allouer un buffer temporaire pour lire le segment par morceaux */
-#define ELF_CHUNK_SIZE 8192
+      /* Lire plusieurs blocs Ext2 par appel pour réutiliser leurs métadonnées. */
+#define ELF_CHUNK_SIZE (64 * 1024)
       uint8_t *seg_buffer = (uint8_t *)kmalloc(ELF_CHUNK_SIZE);
       if (seg_buffer == NULL) {
         KLOG_ERROR("ELF", "Failed to allocate segment buffer");

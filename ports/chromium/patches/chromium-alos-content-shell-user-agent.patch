@@ -1,0 +1,50 @@
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -320,10 +320,10 @@
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   return "X11; ";  // strange, but that's what Firefox uses
+ #elif BUILDFLAG(IS_ANDROID)
+-  return "Linux; ";
+-#elif BUILDFLAG(IS_FUCHSIA)
+-  return "";
+-#elif BUILDFLAG(IS_IOS)
++  return "Linux; ";
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS)
++  return "";
++#elif BUILDFLAG(IS_IOS)
+   return ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET
+              ? "iPad; "
+              : "iPhone; ";
+@@ -353,9 +353,11 @@
+   return "Windows NT 10.0; Win64; x64";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "Fuchsia";
+-#elif BUILDFLAG(IS_LINUX)
+-  return kUnifiedPlatformLinuxX64;
+-#elif BUILDFLAG(IS_IOS)
++#elif BUILDFLAG(IS_LINUX)
++  return kUnifiedPlatformLinuxX64;
++#elif BUILDFLAG(IS_ALOS)
++  return "ALOS x86_64";
++#elif BUILDFLAG(IS_IOS)
+   if (ui::GetDeviceFormFactor() == ui::DEVICE_FORM_FACTOR_TABLET) {
+     return "iPad; CPU iPad OS 14_0 like Mac OS X";
+   }
+@@ -659,10 +661,12 @@
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+   return "Chrome OS";
+ #else
+-  return "Chromium OS";
+-#endif
+-#else
+-  return std::string(version_info::GetOSType());
++  return "Chromium OS";
++#endif
++#elif BUILDFLAG(IS_ALOS)
++  return "ALOS";
++#else
++  return std::string(version_info::GetOSType());
+ #endif
+ }
+ 

@@ -1,0 +1,14 @@
+diff --git a/ui/gl/BUILD.gn b/ui/gl/BUILD.gn
+--- a/ui/gl/BUILD.gn
++++ b/ui/gl/BUILD.gn
+@@ -199,7 +199,9 @@ component("gl") {
+     ]
+   }
+ 
+-  if (use_ozone) {
++  # ALOS uses software surfaces. The GL wrapper still needs the public EGL
++  # headers, but its runtime does not ship ANGLE or the Vulkan loader.
++  if (use_ozone && !is_alos) {
+     if (!is_fuchsia) {
+       if (!use_static_angle) {
+         data_deps += [

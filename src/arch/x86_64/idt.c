@@ -1,5 +1,6 @@
 /* src/arch/x86_64/idt.c - Interrupt Descriptor Table for x86-64 */
 #include "idt.h"
+#include "apic.h"
 #include "gdt.h"
 #include "io.h"
 #include "../../kernel/klog.h"
@@ -259,13 +260,19 @@ extern void process_terminate_fault(uint64_t int_no, uint64_t rip, uint64_t faul
 
 void exception_handler(struct interrupt_frame *frame)
 {
+    uint64_t cr2 = 0;
+    if (frame->int_no == 14) __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    exception_handler_cr2(frame, cr2);
+}
+
+void exception_handler_cr2(struct interrupt_frame *frame, uint64_t cr2)
+{
     uint64_t int_no = frame->int_no;
     uint64_t error_code = frame->error_code;
     
     /* Page Fault (exception 14) */
     if (int_no == 14) {
-        uint64_t fault_addr;
-        __asm__ volatile("mov %%cr2, %0" : "=r"(fault_addr));
+        uint64_t fault_addr = cr2;
 
         vm_fault_result_t result =
             vm_handle_fault(process_current(), fault_addr, error_code);
@@ -285,6 +292,27 @@ void exception_handler(struct interrupt_frame *frame)
         }
         
         /* Kernel mode page fault - delegate to VMM */
+        KLOG_ERROR_HEX("VMM", "Kernel #PF RIP (high): ", (uint32_t)(frame->rip >> 32));
+        KLOG_ERROR_HEX("VMM", "Kernel #PF RIP (low): ", (uint32_t)frame->rip);
+        KLOG_ERROR_HEX("VMM", "Kernel #PF RSP (low): ", (uint32_t)frame->rsp);
+        KLOG_ERROR_HEX("VMM", "RAX (low): ", (uint32_t)frame->rax);
+        KLOG_ERROR_HEX("VMM", "RBX (low): ", (uint32_t)frame->rbx);
+        KLOG_ERROR_HEX("VMM", "RCX (low): ", (uint32_t)frame->rcx);
+        KLOG_ERROR_HEX("VMM", "RDX (low): ", (uint32_t)frame->rdx);
+        KLOG_ERROR_HEX("VMM", "RSI (low): ", (uint32_t)frame->rsi);
+        KLOG_ERROR_HEX("VMM", "RDI (low): ", (uint32_t)frame->rdi);
+        /* Adresses de retour probables (text noyau) sur la pile fautive. */
+        {
+            const uint64_t *sp = (const uint64_t *)frame->rsp;
+            int words = (int)((0x2000 - (frame->rsp & 0xFFF)) / 8);
+            for (int i = 0, n = 0; i < words && n < 16; i++) {
+                uint64_t v = sp[i];
+                if (v >= 0xFFFFFFFF80000000ULL && v < 0xFFFFFFFF80400000ULL) {
+                    KLOG_ERROR_HEX("VMM", "  stack text (low): ", (uint32_t)v);
+                    n++;
+                }
+            }
+        }
         vmm_page_fault_handler(error_code, fault_addr);
         return;
     }
@@ -370,6 +398,18 @@ extern void network_irq_handler(void);
 extern void ata_irq_handler(void);
 extern void virtio_rng_handle_irq(uint8_t irq);
 
+void irq_send_eoi(uint8_t irq)
+{
+    if (apic_is_active()) {
+        apic_eoi();
+        return;
+    }
+    if (irq >= 8) {
+        outb(0xA0, 0x20);  /* Slave PIC */
+    }
+    outb(0x20, 0x20);      /* Master PIC */
+}
+
 void irq_handler(struct interrupt_frame *frame)
 {
     uint64_t irq = frame->int_no - 32;
@@ -400,9 +440,6 @@ void irq_handler(struct interrupt_frame *frame)
             break;
     }
     
-    /* Send EOI to PIC */
-    if (irq >= 8) {
-        outb(0xA0, 0x20);  /* Slave PIC */
-    }
-    outb(0x20, 0x20);      /* Master PIC */
+    /* Envoyer EOI au LAPIC ou au PIC */
+    irq_send_eoi((uint8_t)irq);
 }

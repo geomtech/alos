@@ -14,6 +14,7 @@ param(
     [switch]$Skia,
     [switch]$Net,
     [switch]$Blink,
+    [switch]$BlinkWindow,
     # 16 CPU / 16 Go cote Docker : -j 14 laisse de la marge a la RAM des liens.
     [int]$Jobs = 14,
     # 0 = pas d'infos de debug (compilation/liens beaucoup plus rapides, out/ ~5x
@@ -26,6 +27,7 @@ param(
 # (gn, python, protoc...) sont Linux host ; les objets du toolchain par defaut
 # //build/toolchain/alos:clang_x64 visent ALOS avec la libc et libc++ ALOS.
 $ErrorActionPreference = "Stop"
+if ($BlinkWindow) { $Blink = $true }
 if ($OzoneProbe) { $NativeTests = $true }
 if ($MojoBindings) { $MojoTests = $true }
 # Sonde de compilation V8 ciblee (//v8:v8_libbase) dans out/alos-v8 : elle ne
@@ -36,7 +38,8 @@ if ($Net -and ($V8Probe -or $MojoBindings -or $Rust -or $OzoneProbe -or $Skia)) 
 if ($Skia -and ($V8Probe -or $MojoBindings -or $Rust -or $OzoneProbe)) { throw "-Skia utilise un root target dedie." }
 if ($Rust -and ($V8Probe -or $MojoBindings)) { throw "-Rust utilise un root target dedie." }
 if ($V8Probe -and -not $PSBoundParameters.ContainsKey("Targets")) { $Targets = @("v8:v8_libbase") }
-if ($Blink -and -not $PSBoundParameters.ContainsKey("Targets")) { $Targets = @("third_party/blink/renderer/platform/wtf:wtf") }
+if ($BlinkWindow -and -not $PSBoundParameters.ContainsKey("Targets")) { $Targets = @("content/shell:content_shell") }
+elseif ($Blink -and -not $PSBoundParameters.ContainsKey("Targets")) { $Targets = @("third_party/blink/renderer/platform/wtf:wtf") }
 if ($Net -and -not $PSBoundParameters.ContainsKey("Targets")) { $Targets = @("alos_native/net:net_http_smoke") }
 if ($Skia -and -not $PSBoundParameters.ContainsKey("Targets")) { $Targets = @("alos_native/skia:skia_raster_smoke") }
 if ($Rust -and -not $PSBoundParameters.ContainsKey("Targets")) { $Targets = @("alos_rust:rust_smoke") }
@@ -111,41 +114,124 @@ foreach ($patchName in @(
     "chromium-alos-disable-rust-logger.patch",
     "chromium-alos-skia-no-rust-bridge.patch",
     "chromium-alos-blink-rust-crash-gate.patch",
+    "chromium-alos-headless-gl.patch",
+    "chromium-alos-blink-wtf.patch",
+    "chromium-alos-pa-getentropy.patch",
+    "chromium-alos-ipc-long.patch",
+    "chromium-alos-headless-ui.patch",
+    "chromium-alos-headless-gpu.patch",
+    "chromium-alos-browser-services.patch",
+    "chromium-alos-sqlite-shim.patch",
+    "chromium-alos-media-platform.patch",
+    "chromium-alos-media-constraint-number.patch",
+    "chromium-alos-blink-debug-urls.patch",
+    "chromium-alos-blink-font-style.patch",
+    "chromium-alos-blink-system-fonts.patch",
+    "chromium-alos-blink-platform-smoke.patch",
+    "chromium-alos-blink-core-smoke.patch",
+    "chromium-alos-blink-navigator-platform.patch",
+    "chromium-alos-libxslt-config.patch",
+    "chromium-alos-core-link.patch",
+    "chromium-alos-core-platform-defaults.patch",
+    "chromium-alos-content-shell-assets.patch",
+    "chromium-alos-content-shell-profile.patch",
+    "chromium-alos-content-shell-wasm-traps.patch",
+    "chromium-alos-content-shell-crash-client.patch",
+    "chromium-alos-window-platform-link.patch",
+    "chromium-alos-gfx-font-fallback.patch",
+    "chromium-alos-content-base-link.patch",
+    "chromium-alos-content-service-link.patch",
+    "chromium-alos-content-optional-services-link.patch",
+    "chromium-alos-native-event-observer.patch",
+    "chromium-alos-content-native-services-link.patch",
+    "chromium-alos-content-compiler-builtins.patch",
+    "chromium-alos-gpu-control-list.patch",
+    "chromium-alos-btm-in-memory.patch",
+    "chromium-alos-compatible-profile-storage.patch",
+    "chromium-alos-shell-navigation.patch",
+    "chromium-alos-in-process-renderer-path.patch",
+    "chromium-alos-optional-test-data-path.patch",
+    "chromium-alos-gin-jit-reservation.patch",
+    "chromium-alos-content-shell-paint-log.patch",
+    "chromium-alos-content-shell-navigation-start.patch",
+    "chromium-alos-content-shell-load-complete.patch",
+    "chromium-alos-content-shell-peak-rss.patch",
+    "chromium-alos-content-shell-runtime-only.patch",
+    "chromium-alos-shell-platform-id.patch",
+    "chromium-alos-shell-software-runtime.patch",
+    "chromium-alos-download-type-policy.patch",
+    "chromium-alos-desktop-policy.patch",
+    "chromium-alos-content-shell-user-agent.patch",
+    "chromium-alos-enterprise-platform.patch",
+    "chromium-alos-content-native-compat.patch",
+    "chromium-alos-autofill-field-include.patch",
+    "chromium-alos-autofill-help-features.patch",
+    "chromium-alos-content-process-signals.patch",
+    "chromium-alos-disable-linux-zygote.patch",
+    "chromium-alos-unchecked-alloc.patch",
+    "chromium-alos-path-service.patch",
+    "chromium-alos-readonly-file-mmap.patch",
+    "chromium-alos-minizip.patch",
+    "chromium-alos-devtools-cpu-throttle.patch",
     "chromium-alos-platform-gates.patch",
     "chromium-alos-skip-test-targets.patch",
     "chromium-alos-field-trial-key.patch",
     "chromium-alos-rust-target.patch",
     "chromium-alos-rust-host-tls.patch",
     "chromium-alos-cxxbridge-target-path.patch",
-    "chromium-alos-net-trust-store.patch"
+    "chromium-alos-net-trust-store.patch",
+    "chromium-alos-runtime-platform-branches.patch"
 )) {
     $patch = Join-Path $repo ("ports\chromium\patches\" + $patchName)
-    & git -C $src apply --reverse --check $patch 2>$null
+    # Les patchs historiques et le checkout ext4 peuvent avoir des fins de ligne differentes.
+    & git -C $src apply --ignore-space-change --reverse --check $patch 2>$null
     if ($LASTEXITCODE -ne 0) {
-        & git -C $src apply --check $patch 2>$null
+        & git -C $src apply --ignore-space-change --check $patch 2>$null
         if ($LASTEXITCODE) { throw "Patch $patchName incompatible avec le checkout Chromium." }
-        & git -C $src apply $patch
+        & git -C $src apply --ignore-space-change $patch
         if ($LASTEXITCODE) { throw "Application du patch $patchName echouee." }
     }
-    foreach ($dependency in @(
-        @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-thread-id.patch"; Strip = 1 },
-        @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-unsupported-regex.patch"; Strip = 1 },
-        @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-optional-signals.patch"; Strip = 3 },
-        @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-native-shared-memory.patch"; Strip = 1 },
-        @{ Path = "third_party\icu"; Patch = "icu-alos-no-decimal-signals.patch"; Strip = 3 },
-        @{ Path = "third_party\dawn"; Patch = "dawn-alos-common.patch"; Strip = 1 },
-        @{ Path = "third_party\skia"; Patch = "skia-alos-features.patch"; Strip = 1 }
-    )) {
-        $directory = Join-Path $src $dependency.Path
-        $patch = Join-Path $repo ("ports\chromium\patches\" + $dependency.Patch)
-        $strip = "-p$($dependency.Strip)"
-        & git -C $directory apply $strip --reverse --check $patch 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            & git -C $directory apply $strip --check $patch 2>$null
-            if ($LASTEXITCODE) { throw "Patch $($dependency.Patch) incompatible avec $directory." }
-            & git -C $directory apply $strip $patch
-            if ($LASTEXITCODE) { throw "Application du patch $($dependency.Patch) echouee." }
-        }
+}
+$dependencyPatches = @(
+    @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-thread-id.patch"; Strip = 1 },
+    @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-unsupported-regex.patch"; Strip = 1 },
+    @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-optional-signals.patch"; Strip = 3 },
+    @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-native-shared-memory.patch"; Strip = 1 },
+    @{ Path = "third_party\perfetto"; Patch = "perfetto-alos-posix-platform.patch"; Strip = 1 },
+    @{ Path = "third_party\icu"; Patch = "icu-alos-no-decimal-signals.patch"; Strip = 3 },
+    @{ Path = "third_party\dawn"; Patch = "dawn-alos-common.patch"; Strip = 1 },
+    @{ Path = "third_party\skia"; Patch = "skia-alos-features.patch"; Strip = 1 }
+)
+if ($BlinkWindow) {
+    $dependencyPatches += @(
+        @{ Path = "third_party\openscreen\src"; Patch = "openscreen-alos-scan-formats.patch"; Strip = 1 },
+        @{ Path = "third_party\libaddressinput\src"; Patch = "libaddressinput-alos-time-difference.patch"; Strip = 1 }
+    )
+}
+if ($Blink) {
+    $dependencyPatches += @(
+        @{ Path = "third_party\angle"; Patch = "angle-alos-posix-helpers.patch"; Strip = 1 },
+        @{ Path = "third_party\dawn"; Patch = "dawn-alos-platform.patch"; Strip = 1 },
+        @{ Path = "third_party\flac"; Patch = "flac-alos-file-metadata.patch"; Strip = 1 },
+        @{ Path = "third_party\sqlite\src"; Patch = "sqlite-alos-ownership.patch"; Strip = 1 },
+        @{ Path = "third_party\webrtc"; Patch = "webrtc-alos-thread-and-address-types.patch"; Strip = 1 },
+        @{ Path = "third_party\webrtc"; Patch = "webrtc-alos-poll.patch"; Strip = 1 },
+        @{ Path = "third_party\libwebm\source"; Patch = "libwebm-alos-uid.patch"; Strip = 1 },
+        @{ Path = "third_party\farmhash\src"; Patch = "farmhash-alos-byte-order.patch"; Strip = 1 },
+        @{ Path = "third_party\libsrtp"; Patch = "libsrtp-alos-benchmark-clock.patch"; Strip = 1 },
+        @{ Path = "third_party\tflite\src"; Patch = "tflite-alos-cache-and-entropy.patch"; Strip = 1 }
+    )
+}
+foreach ($dependency in $dependencyPatches) {
+    $directory = Join-Path $src $dependency.Path
+    $patch = Join-Path $repo ("ports\chromium\patches\" + $dependency.Patch)
+    $strip = "-p$($dependency.Strip)"
+    & git -C $directory apply $strip --reverse --check $patch 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        & git -C $directory apply $strip --check $patch 2>$null
+        if ($LASTEXITCODE) { throw "Patch $($dependency.Patch) incompatible avec $directory." }
+        & git -C $directory apply $strip $patch
+        if ($LASTEXITCODE) { throw "Application du patch $($dependency.Patch) echouee." }
     }
 }
 foreach ($library in @("libc++.a", "libc++abi.a")) {
@@ -389,21 +475,42 @@ if ($Net) {
     $args_gn += "`ntreat_warnings_as_errors = false`nv8_enable_temporal_support = false"
 }
 if ($Blink) {
+    $blinkSource = Join-Path $repo "ports\chromium\blink"
+    $blinkDestination = Join-Path $src "alos_native\blink"
+    New-Item -ItemType Directory -Force $blinkDestination | Out-Null
+    Copy-Item -Path (Join-Path $blinkSource "*") -Destination $blinkDestination -Force
+
     # Blink/content : meme base que -Net avec use_blink=true ; extensions, plugins,
     # impression, webrtc, media/ffmpeg/vpx/dav1d, WebGPU et fontconfig coupes ;
-    # Ozone ALOS (voir ports/chromium/ozone). Etat : docs/chromium-port.md.
+    # Ozone logiciel : headless ou fenetres libgui, sans EGL/Vulkan.
     $args_gn += "`nuse_blink = true`nuse_nss_certs = false`nuse_cups = false`nuse_kerberos = false"
     $args_gn += "`nenable_rust_cxx = true`nenable_chromium_prelude = true`nchrome_root_store_only = true"
     $args_gn += "`nenable_supervised_users = true`nuse_xkbcommon = false`nuse_glib = false`nuse_gbm = false"
     $args_gn += "`nuse_dbus = false`nuse_udev = false`nuse_libinput = false`nuse_pulseaudio = false`nuse_alsa = false"
     $args_gn += "`nuse_cras = false`nuse_vaapi = false`nuse_v4l2_codec = false`nuse_atk = false`nuse_gtk = false"
     $args_gn += "`nozone_auto_platforms = false`nozone_platform_x11 = false`nozone_platform_wayland = false`nozone_platform_drm = false"
-    $args_gn += "`nuse_ozone = true`nozone_platform = `"alos`""
+    $args_gn += "`nuse_ozone = true`nuse_aura = true`nozone_platform = `"headless`"`nozone_platform_headless = true"
+    if ($BlinkWindow) {
+        # Le snapshot V8 general reste actif. Blink construit les contextes JS
+        # a l'execution, sans un second build Blink pour la toolchain hote.
+        $args_gn += "`nuse_v8_context_snapshot = false"
+        $args_gn += "`nuse_dawn = false`nbuild_dawn_tests = false"
+        $args_gn += "`ndawn_use_swiftshader = false`ndawn_enable_vulkan = false"
+        $ozoneSource = Join-Path $repo "ports\chromium\ozone"
+        $ozoneDestination = Join-Path $src "alos_native\ozone"
+        New-Item -ItemType Directory -Force $ozoneDestination | Out-Null
+        Copy-Item -Path (Join-Path $ozoneSource "*") -Destination $ozoneDestination -Force
+        $args_gn += "`nozone_extra_path = `"//alos_native/ozone/ozone_extra.gni`""
+    } else {
+        $args_gn += "`nozone_extra_path = `"//alos_native/blink/ozone_extra.gni`""
+    }
+    $args_gn += "`nenable_vulkan = false`nenable_swiftshader = false`nenable_swiftshader_vulkan = false`nangle_shared_libvulkan = false"
     $args_gn += "`nenable_extensions = false`nenable_extensions_core = false`nenable_plugins = false`nenable_pdf = false"
-    $args_gn += "`nenable_printing = false`nenable_print_preview = false`nenable_webrtc = false`nenable_nacl = false"
+    $args_gn += "`nenable_printing = false`nenable_print_preview = false`nenable_webrtc = false"
     $args_gn += "`nenable_remoting = false`nenable_reporting = false`nuse_pangocairo = false`nuse_fontconfig = false"
-    $args_gn += "`nmedia_use_ffmpeg = false`nmedia_use_libvpx = false`nenable_libaom_decoder = false`nenable_dav1d_decoder = false"
+    $args_gn += "`nmedia_use_ffmpeg = false`nmedia_use_libvpx = false`nenable_libaom = false`nenable_dav1d_decoder = false"
     $args_gn += "`nproprietary_codecs = false`nenable_ffmpeg_video_decoders = false`nenable_openh264 = false`nenable_webgpu = false"
+    $args_gn += "`ndisable_fieldtrial_testing_config = true`nskia_use_dawn = false"
     $args_gn += "`ntreat_warnings_as_errors = false`nv8_enable_temporal_support = false"
 }
 if ($Ccache) { $args_gn += "`ncc_wrapper = `"ccache`"" }
@@ -437,15 +544,50 @@ if ($ext4Volume) {
         & docker run --rm -v "${libcxx}:/s:ro" -v "alos-libcxx:/d" alos-runtime sh -c "cp -a /s/. /d/"
         if ($LASTEXITCODE) { throw "Copie de libc++ vers le volume alos-libcxx echouee." }
     }
-    # Depot ALOS : seuls les dossiers lus par le build sont synchronises (libc,
-    # libm, libgui, en-tetes noyau/ABI, ports/chromium) vers alos-repo.
+    # Synchroniser vers alos-repo les fichiers lus par le build et le linker.
     & docker run --rm -v "${repo}:/s:ro" -v "alos-repo:/d" alos-runtime sh -c `
-        "cd /s && tar cf - src/include src/userland/libc src/userland/libm src/userland/libgui ports/chromium | (cd /d && tar xf -)"
+        "cd /s && tar cf - src/include src/userland/libc src/userland/libm src/userland/libgui src/userland/linker.ld ports/chromium | (cd /d && tar xf -)"
     if ($LASTEXITCODE) { throw "Synchronisation du depot ALOS vers alos-repo echouee." }
+    if ($Blink -and -not $GenOnly) {
+        # L'archive et les objets suivis par Git peuvent etre plus anciens que les sources.
+        & docker run --rm -v "alos-repo:/alos" -w /alos alos-runtime make -B -s -j "$Jobs" -C src/userland/libc
+        if ($LASTEXITCODE) { throw "Reconstruction de la libc ALOS pour Blink echouee." }
+    }
 }
 $mounts = @("run", "--rm", "-v", $srcMount, "-v", "${gn}:/gn:ro",
             "-v", $libcxxMount, "-v", $repoMount) + $ccacheMounts + @(
             "-w", "/chromium", $dockerImage)
+if ($BlinkWindow) {
+    # Le checkout partiel ne lance pas les hooks gclient declares dans DEPS.
+    $browserHooks = @'
+git config --global --add safe.directory /chromium
+git config --global --add safe.directory /chromium/third_party/skia
+python3 build/util/lastchange.py -m GPU_LISTS_VERSION --revision-id-only --header gpu/config/gpu_lists_version.h
+python3 build/util/lastchange.py -m SKIA_COMMIT_HASH -s third_party/skia --header skia/ext/skia_commit_hash.h
+
+# WebAudio needs two System V x86-64 Clang builtins. Extract only self-contained
+# objects from the pinned toolchain, with no host CRT or libc dependency.
+llvm_bin=third_party/llvm-build/Release+Asserts/bin
+runtime=$("$llvm_bin/clang" --target=x86_64-unknown-linux-gnu --rtlib=compiler-rt --print-libgcc-file-name)
+mkdir -p alos_native
+work=$(mktemp -d alos_native/.compiler-rt.XXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+for member in muldc3.c.o divdc3.c.o; do
+    "$llvm_bin/llvm-ar" p "$runtime" "$member" > "$work/$member"
+    undefined=$("$llvm_bin/llvm-nm" --undefined-only "$work/$member")
+    if [ -n "$undefined" ]; then
+        echo "Unexpected dependency in $member: $undefined" >&2
+        exit 1
+    fi
+done
+"$llvm_bin/llvm-ar" rcs "$work/builtins.a" "$work/muldc3.c.o" "$work/divdc3.c.o"
+if ! cmp -s "$work/builtins.a" alos_native/alos_compiler_rt.a; then
+    mv "$work/builtins.a" alos_native/alos_compiler_rt.a
+fi
+'@
+    & docker @mounts sh -ec ($browserHooks -replace "`r", "")
+    if ($LASTEXITCODE) { throw "Preparation de content_shell echouee (revisions GPU/Skia ou builtins Clang)." }
+}
 $generate = @("/gn/gn", "gen", $outDirectory)
 if ($MojoBindings) {
     $generate += "--root-target=//alos_mojo:mojo_bindings_smoke"
@@ -453,7 +595,7 @@ if ($MojoBindings) {
 if ($V8Probe) { $generate += "--root-target=//v8:v8_libbase" }
 if ($Skia) { $generate += "--root-target=//alos_native/skia:skia_raster_smoke" }
 if ($Net) { $generate += "--root-target=//alos_native/net:net_http_smoke" }
-if ($Blink) { $generate += "--root-target=//third_party/blink/renderer/platform/wtf:wtf" }
+if ($Blink) { $generate += "--root-target=//$($Targets[0] -replace '^//')" }
 if ($OzoneProbe) { $generate += "--root-target=//alos_native/ozone:ozone_interface_probe" }
 if ($Rust) { $generate += "--root-target=//alos_rust:rust_smoke" }
 & docker @mounts @generate

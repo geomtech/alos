@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include "../include/limine.h"
 
 /* Taille d'un bloc/page physique : 4 KiB */
@@ -50,6 +51,17 @@ void* pmm_alloc_blocks(uint64_t count);
  * @param p Adresse physique du bloc à libérer (doit être alignée sur 4 KiB)
  */
 void pmm_free_block(void* p);
+
+/*
+ * Compteur de references des frames user privees partagees copy-on-write.
+ * Un frame alloue a une seule reference ; share en ajoute une (false si le
+ * frame n'est pas suivi ou si le compteur sature : copier a la place),
+ * release en retire une et libere le frame a la derniere (retourne true).
+ * Operations atomiques, utilisables sans verrou global.
+ */
+bool pmm_page_share(uint64_t phys);
+bool pmm_page_exclusive(uint64_t phys);
+bool pmm_page_release(uint64_t phys);
 
 /**
  * Libère plusieurs blocs contigus de mémoire physique.

@@ -1,5 +1,6 @@
 /* src/fs/ext2.c - Ext2 Filesystem Driver Implementation */
 #include "ext2.h"
+#include "block_cache.h"
 #include "../kernel/timer.h"
 #include "vfs.h"
 #include "../drivers/ata.h"
@@ -55,22 +56,11 @@ static size_t strlen(const char* s)
  * =========================================== */
 
 /**
- * Lit un bloc du disque.
+ * Lit un bloc du disque (via le cache de blocs en RAM).
  */
 int ext2_read_block(ext2_fs_t* fs, uint32_t block_num, void* buffer)
 {
-    /* Calculer le LBA de départ */
-    uint32_t sectors_per_block = fs->block_size / 512;
-    uint32_t lba = block_num * sectors_per_block;
-    
-    /* Lire les secteurs */
-    for (uint32_t i = 0; i < sectors_per_block; i++) {
-        if (ata_read_sectors(lba + i, 1, (uint8_t*)buffer + i * 512) != 0) {
-            return -1;
-        }
-    }
-    
-    return 0;
+    return block_cache_read(fs, block_num, buffer);
 }
 
 /**
@@ -121,40 +111,44 @@ int ext2_read_inode(ext2_fs_t* fs, uint32_t inode_num, ext2_inode_t* inode)
  * =========================================== */
 
 /**
- * Écrit un bloc sur le disque.
+ * Écrit un bloc sur le disque (via le cache de blocs write-back en RAM).
  */
 int ext2_write_block(ext2_fs_t* fs, uint32_t block_num, const void* buffer)
 {
-    /* Calculer le LBA de départ */
-    uint32_t sectors_per_block = fs->block_size / 512;
-    uint32_t lba = block_num * sectors_per_block;
-    
-    /* Écrire les secteurs */
-    for (uint32_t i = 0; i < sectors_per_block; i++) {
-        if (ata_write_sectors(lba + i, 1, (const uint8_t*)buffer + i * 512) != 0) {
-            return -1;
-        }
-    }
-    
-    return 0;
+    return block_cache_write(fs, block_num, buffer);
 }
 
 /**
- * Écrit le superblock sur le disque.
- * Le superblock est toujours à l'offset 1024 (LBA 2).
+ * Écrit le superblock dans le cache de blocs (cohérent avec le bloc 0 ou 1).
+ * Le superblock est toujours à l'offset 1024 (bloc 1 si block_size == 1024,
+ * ou offset 1024 dans le bloc 0 si block_size >= 2048).
  */
 int ext2_write_superblock(ext2_fs_t* fs)
 {
-    /* Le superblock fait 1024 octets et commence à l'offset 1024 */
-    /* Donc il occupe les secteurs 2 et 3 (LBA) */
-    uint8_t buffer[1024];
-    memcpy(buffer, &fs->superblock, sizeof(ext2_superblock_t));
-    
-    if (ata_write_sectors(2, 2, buffer) != 0) {
+    if (fs == NULL || fs->block_size < 1024 || fs->block_size > 4096) {
         return -1;
     }
-    
-    return 0;
+
+    if (fs->block_size == 1024) {
+        return ext2_write_block(fs, 1, &fs->superblock) == 0 ? 0 : -1;
+    }
+
+    uint8_t* block_buffer = (uint8_t*)kmalloc(fs->block_size);
+    if (block_buffer == NULL) {
+        return -1;
+    }
+
+    if (ext2_read_block(fs, 0, block_buffer) != 0) {
+        kfree(block_buffer);
+        return -1;
+    }
+
+    memcpy(block_buffer + EXT2_SUPERBLOCK_OFFSET, &fs->superblock,
+           sizeof(ext2_superblock_t));
+
+    int result = ext2_write_block(fs, 0, block_buffer);
+    kfree(block_buffer);
+    return result == 0 ? 0 : -1;
 }
 
 /**
@@ -616,67 +610,91 @@ static int ext2_read_inode_data(ext2_fs_t* fs, ext2_inode_t* inode,
     uint32_t block_offset = offset % fs->block_size;
     
     uint32_t ptrs_per_block = fs->block_size / sizeof(uint32_t);
+    uint32_t* indirect_block = NULL;
+    uint32_t cached_indirect = 0;
+    uint32_t cached_group = UINT32_MAX;
+    uint32_t second_block = 0;
+    int result = -1;
     
+    uint32_t sectors_per_block = fs->block_size / 512;
+    uint32_t max_run = sectors_per_block ? 256 / sectors_per_block : 0;
+
     while (bytes_read < size) {
         uint32_t block_num = 0;
+        /* Table contenant les numéros des blocs suivants, pour regrouper les lectures. */
+        const uint32_t* run_table = NULL;
+        uint32_t run_index = 0;
+        uint32_t run_limit = 0;
         
         if (block_index < 12) {
             /* Bloc direct */
             block_num = inode->i_block[block_index];
-        } else if (block_index < 12 + ptrs_per_block) {
-            /* Bloc indirect simple */
+            run_table = inode->i_block;
+            run_index = block_index;
+            run_limit = 12;
+        } else {
             uint32_t indirect_index = block_index - 12;
-            uint32_t* indirect_block = (uint32_t*)kmalloc(fs->block_size);
-            if (indirect_block == NULL) {
-                kfree(block_buffer);
-                return -1;
+            uint32_t table_block = inode->i_block[12];
+
+            if (indirect_index >= ptrs_per_block * (ptrs_per_block + 1)) {
+                result = bytes_read ? (int)bytes_read : -EFBIG;
+                goto done;
             }
-            
-            if (inode->i_block[12] == 0) {
-                block_num = 0;
-            } else if (ext2_read_block(fs, inode->i_block[12], indirect_block) == 0) {
-                block_num = indirect_block[indirect_index];
-            } else {
-                kfree(indirect_block);
-                kfree(block_buffer);
-                return bytes_read ? (int)bytes_read : -EIO;
+            if (!indirect_block) {
+                indirect_block = kmalloc(fs->block_size);
+                if (!indirect_block) goto done;
             }
-            kfree(indirect_block);
-        } else if (block_index < 12 + ptrs_per_block + ptrs_per_block * ptrs_per_block) {
-            /* Bloc indirect double */
-            uint32_t di_index = block_index - 12 - ptrs_per_block;
-            uint32_t di_first = di_index / ptrs_per_block;
-            uint32_t di_second = di_index % ptrs_per_block;
-            
-            uint32_t* indirect_block = (uint32_t*)kmalloc(fs->block_size);
-            if (indirect_block == NULL) {
-                kfree(block_buffer);
-                return -1;
-            }
-            
-            if (inode->i_block[13] == 0) {
-                block_num = 0;
-            } else if (ext2_read_block(fs, inode->i_block[13], indirect_block) == 0) {
-                uint32_t second_block = indirect_block[di_first];
-                if (second_block == 0) {
-                    block_num = 0;
-                } else if (ext2_read_block(fs, second_block, indirect_block) == 0) {
-                    block_num = indirect_block[di_second];
-                } else {
-                    kfree(indirect_block);
-                    kfree(block_buffer);
-                    return bytes_read ? (int)bytes_read : -EIO;
+
+            if (indirect_index >= ptrs_per_block) {
+                indirect_index -= ptrs_per_block;
+                uint32_t group = indirect_index / ptrs_per_block;
+                indirect_index %= ptrs_per_block;
+
+                if (group != cached_group) {
+                    second_block = 0;
+                    if (inode->i_block[13]) {
+                        if (ext2_read_block(fs, inode->i_block[13], indirect_block) != 0)
+                            goto metadata_error;
+                        second_block = indirect_block[group];
+                        cached_indirect = 0;
+                    }
+                    cached_group = group;
                 }
-            } else {
-                kfree(indirect_block);
-                kfree(block_buffer);
-                return bytes_read ? (int)bytes_read : -EIO;
+                table_block = second_block;
             }
-            kfree(indirect_block);
+
+            /* Réutiliser la table tant que la lecture reste dans le même groupe. */
+            if (table_block) {
+                if (table_block != cached_indirect) {
+                    if (ext2_read_block(fs, table_block, indirect_block) != 0)
+                        goto metadata_error;
+                    cached_indirect = table_block;
+                }
+                block_num = indirect_block[indirect_index];
+                run_table = indirect_block;
+                run_index = indirect_index;
+                run_limit = ptrs_per_block;
+            }
         }
-        else {
-            kfree(block_buffer);
-            return bytes_read ? (int)bytes_read : -EFBIG;
+
+        if (block_num && block_offset == 0 && run_table && max_run > 1 &&
+            size - bytes_read >= 2 * fs->block_size) {
+            uint32_t run = 1;
+            uint32_t wanted = (size - bytes_read) / fs->block_size;
+            if (wanted > max_run) wanted = max_run;
+            while (run < wanted && run_index + run < run_limit &&
+                   run_table[run_index + run] == block_num + run) {
+                run++;
+            }
+            if (run > 1) {
+                if (block_cache_read_contiguous(fs, block_num, run,
+                                                buffer + bytes_read) != 0) {
+                    goto done;
+                }
+                bytes_read += run * fs->block_size;
+                block_index += run;
+                continue;
+            }
         }
         
         if (block_num == 0) {
@@ -690,8 +708,7 @@ static int ext2_read_inode_data(ext2_fs_t* fs, ext2_inode_t* inode,
         } else {
             /* Lire le bloc */
             if (ext2_read_block(fs, block_num, block_buffer) != 0) {
-                kfree(block_buffer);
-                return -1;
+                goto done;
             }
             
             uint32_t to_copy = fs->block_size - block_offset;
@@ -706,9 +723,15 @@ static int ext2_read_inode_data(ext2_fs_t* fs, ext2_inode_t* inode,
         block_index++;
         block_offset = 0;
     }
-    
+    result = bytes_read;
+    goto done;
+
+metadata_error:
+    result = bytes_read ? (int)bytes_read : -EIO;
+done:
+    if (indirect_block) kfree(indirect_block);
     kfree(block_buffer);
-    return bytes_read;
+    return result;
 }
 
 /* ===========================================
@@ -1082,9 +1105,24 @@ static int ext2_vfs_close(vfs_node_t* node)
 
 static int ext2_vfs_sync(vfs_node_t* node)
 {
+    enum { SLOW_SYNC_MS = 100 };
     if (!node || !node->fs_data) return -EIO;
-    /* Les donnees et metadonnees Ext2 sont ecrites immediatement par ATA. */
-    return ata_flush() == 0 ? 0 : -EIO;
+    ext2_node_data_t* data = (ext2_node_data_t*)node->fs_data;
+    if (!data->fs) return -EIO;
+    /* Écrire tous les blocs sales en RAM vers ATA avant de flusher le disque. */
+    uint64_t start = timer_get_uptime_ms();
+    int error = block_cache_flush_all(data->fs);
+    uint64_t writeback_end = timer_get_uptime_ms();
+    /* Les écritures ATA peuvent rester dans le cache du disque. */
+    if (!error && ata_flush() != 0) error = -EIO;
+    uint64_t end = timer_get_uptime_ms();
+    if (writeback_end - start >= SLOW_SYNC_MS)
+        KLOG_WARN_DEC("EXT2", "Slow block writeback, ms: ",
+                      (uint32_t)(writeback_end - start));
+    if (end - writeback_end >= SLOW_SYNC_MS)
+        KLOG_WARN_DEC("EXT2", "Slow ATA cache flush, ms: ",
+                      (uint32_t)(end - writeback_end));
+    return error;
 }
 
 static int ext2_trim_inode(ext2_fs_t*, ext2_inode_t*, uint64_t, uint32_t*);
@@ -1833,8 +1871,7 @@ int ext2_vfs_create(vfs_node_t* parent, const char* name, uint32_t type)
         return -1;
     }
     
-    klog(LOG_INFO, "EXT2", "Created file: ");
-    klog(LOG_INFO, "EXT2", name);
+    klog_text(LOG_DEBUG, "EXT2", "Created file: ", name);
     
     return 0;
 }
@@ -1966,8 +2003,7 @@ static int ext2_mkdir_mode(vfs_node_t* parent, const char* name, uint32_t mode)
         ext2_write_group_desc(fs, group);
     }
     
-    klog(LOG_INFO, "EXT2", "Created directory: ");
-    klog(LOG_INFO, "EXT2", name);
+    klog_text(LOG_DEBUG, "EXT2", "Created directory: ", name);
     
     return 0;
 }
@@ -2248,8 +2284,7 @@ int ext2_vfs_unlink(vfs_node_t* parent, const char* name)
     if (target->fs_data) kfree(target->fs_data);
     kfree(target);
     
-    klog(LOG_INFO, "EXT2", "Removed: ");
-    klog(LOG_INFO, "EXT2", name);
+    klog_text(LOG_DEBUG, "EXT2", "Removed: ", name);
     
     return 0;
 }
@@ -2493,6 +2528,9 @@ int ext2_unmount(vfs_mount_t* mount)
         /* Marquer le FS comme "clean" (proprement démonté) */
         fs->superblock.s_state = EXT2_VALID_FS;
         ext2_write_superblock(fs);
+        block_cache_flush_all(fs);
+        ata_flush();
+        block_cache_invalidate_fs(fs);
         
         if (fs->group_descs != NULL) {
             kfree(fs->group_descs);

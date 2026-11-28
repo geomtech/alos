@@ -1,6 +1,7 @@
 /* src/pmm.c - Physical Memory Manager for x86-64 with Limine */
 #include "pmm.h"
 #include "../kernel/klog.h"
+#include "../kernel/thread.h"
 
 /* Symboles définis dans le linker script */
 extern char _kernel_start[];
@@ -23,6 +24,15 @@ extern char _kernel_phys_end[];
 
 /* Le bitmap statique */
 static uint8_t pmm_bitmap[PMM_BITMAP_SIZE];
+
+/* Verrou SMP protégeant pmm_bitmap et pmm_used_blocks (IRQ-safe).
+ * pmm_shares[] utilise des opérations atomiques sans verrou. */
+static spinlock_t g_pmm_lock;
+
+/* References supplementaires par frame (0 = un seul proprietaire). Seules
+ * les pages user privees partagees copy-on-write apres fork en portent ;
+ * toutes les mises a jour sont atomiques (pas d'hypothese UP). */
+static uint16_t pmm_shares[PMM_MAX_BLOCKS];
 
 /* Statistiques */
 static uint64_t pmm_total_blocks = 0;
@@ -147,6 +157,8 @@ static int64_t pmm_find_first_free_sequence(uint64_t count)
 
 void init_pmm_limine(struct limine_memmap_response *memmap, uint64_t hhdm_offset)
 {
+    spinlock_init(&g_pmm_lock);
+
     /* Sauvegarder l'offset HHDM */
     pmm_hhdm_offset = hhdm_offset;
     
@@ -228,20 +240,63 @@ void init_pmm_limine(struct limine_memmap_response *memmap, uint64_t hhdm_offset
 
 void* pmm_alloc_block(void)
 {
+    uint64_t flags = spinlock_irqsave(&g_pmm_lock);
     if (pmm_used_blocks >= pmm_total_blocks) {
+        spinlock_irqrestore(&g_pmm_lock, flags);
         return NULL; /* Plus de mémoire disponible */
     }
 
     int64_t block = pmm_find_first_free();
     if (block < 0) {
+        spinlock_irqrestore(&g_pmm_lock, flags);
         return NULL; /* Aucun bloc libre trouvé */
     }
 
     bitmap_set((uint64_t)block);
     pmm_used_blocks++;
+    __atomic_store_n(&pmm_shares[block], 0, __ATOMIC_RELAXED);
+    spinlock_irqrestore(&g_pmm_lock, flags);
 
     /* Retourne l'adresse virtuelle via HHDM */
     return (void*)(PMM_BLOCK_TO_ADDR(block) + pmm_hhdm_offset);
+}
+
+bool pmm_page_share(uint64_t phys)
+{
+    uint64_t block = PMM_ADDR_TO_BLOCK(phys);
+    if (block >= pmm_total_blocks || block >= PMM_MAX_BLOCKS) return false;
+    uint16_t count = __atomic_load_n(&pmm_shares[block], __ATOMIC_RELAXED);
+    do {
+        if (count == UINT16_MAX) return false;
+    } while (!__atomic_compare_exchange_n(&pmm_shares[block], &count,
+                                          (uint16_t)(count + 1), false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    return true;
+}
+
+bool pmm_page_exclusive(uint64_t phys)
+{
+    uint64_t block = PMM_ADDR_TO_BLOCK(phys);
+    return block >= PMM_MAX_BLOCKS ||
+           __atomic_load_n(&pmm_shares[block], __ATOMIC_ACQUIRE) == 0;
+}
+
+bool pmm_page_release(uint64_t phys)
+{
+    uint64_t block = PMM_ADDR_TO_BLOCK(phys);
+    if (block < PMM_MAX_BLOCKS) {
+        uint16_t count = __atomic_load_n(&pmm_shares[block], __ATOMIC_ACQUIRE);
+        while (count != 0) {
+            if (__atomic_compare_exchange_n(&pmm_shares[block], &count,
+                                            (uint16_t)(count - 1), false,
+                                            __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+                return false;
+            }
+        }
+    }
+    pmm_free_block((void*)(PMM_ALIGN_DOWN(phys) + pmm_hhdm_offset));
+    return true;
 }
 
 void* pmm_alloc_blocks(uint64_t count)
@@ -254,16 +309,21 @@ void* pmm_alloc_blocks(uint64_t count)
         return pmm_alloc_block();
     }
     
+    uint64_t flags = spinlock_irqsave(&g_pmm_lock);
     int64_t start_block = pmm_find_first_free_sequence(count);
     if (start_block < 0) {
+        spinlock_irqrestore(&g_pmm_lock, flags);
         return NULL; /* Pas assez de blocs contigus */
     }
     
     /* Marquer tous les blocs comme utilisés */
     for (uint64_t i = 0; i < count; i++) {
-        bitmap_set((uint64_t)start_block + i);
+        uint64_t b = (uint64_t)start_block + i;
+        bitmap_set(b);
         pmm_used_blocks++;
+        __atomic_store_n(&pmm_shares[b], 0, __ATOMIC_RELAXED);
     }
+    spinlock_irqrestore(&g_pmm_lock, flags);
     
     /* Retourne l'adresse virtuelle via HHDM */
     return (void*)(PMM_BLOCK_TO_ADDR(start_block) + pmm_hhdm_offset);
@@ -279,10 +339,12 @@ void pmm_free_block(void* p)
         return; /* Adresse invalide */
     }
 
+    uint64_t flags = spinlock_irqsave(&g_pmm_lock);
     if (bitmap_test(block)) {
         bitmap_clear(block);
         pmm_used_blocks--;
     }
+    spinlock_irqrestore(&g_pmm_lock, flags);
 }
 
 void pmm_free_blocks(void* p, uint64_t count)
@@ -295,6 +357,7 @@ void pmm_free_blocks(void* p, uint64_t count)
     uint64_t addr = (uint64_t)p - pmm_hhdm_offset;
     uint64_t start_block = PMM_ADDR_TO_BLOCK(addr);
     
+    uint64_t flags = spinlock_irqsave(&g_pmm_lock);
     for (uint64_t i = 0; i < count; i++) {
         uint64_t block = start_block + i;
         if (block < pmm_total_blocks && bitmap_test(block)) {
@@ -302,6 +365,7 @@ void pmm_free_blocks(void* p, uint64_t count)
             pmm_used_blocks--;
         }
     }
+    spinlock_irqrestore(&g_pmm_lock, flags);
 }
 
 uint64_t pmm_get_total_blocks(void)
@@ -316,12 +380,18 @@ uint64_t pmm_get_usable_blocks(void)
 
 uint64_t pmm_get_used_blocks(void)
 {
-    return pmm_used_blocks;
+    uint64_t flags = spinlock_irqsave(&g_pmm_lock);
+    uint64_t used = pmm_used_blocks;
+    spinlock_irqrestore(&g_pmm_lock, flags);
+    return used;
 }
 
 uint64_t pmm_get_free_blocks(void)
 {
-    return pmm_total_blocks - pmm_used_blocks;
+    uint64_t flags = spinlock_irqsave(&g_pmm_lock);
+    uint64_t free_blocks = pmm_total_blocks - pmm_used_blocks;
+    spinlock_irqrestore(&g_pmm_lock, flags);
+    return free_blocks;
 }
 
 uint64_t pmm_get_free_memory(void)

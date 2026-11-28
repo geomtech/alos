@@ -1,0 +1,76 @@
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -2353,6 +2353,9 @@
+       "files/file_path_watcher.h",
+       "sync_socket.cc",
+       "sync_socket.h",
+     ]
++    if (is_alos) {
++      sources += [ "files/file_path_watcher_stub.cc" ]
++    }
+   }
+ 
+diff --git a/base/process/process_metrics.cc b/base/process/process_metrics.cc
+--- a/base/process/process_metrics.cc
++++ b/base/process/process_metrics.cc
+@@ -135,6 +135,14 @@
+                                   &last_package_idle_wakeups_time_);
+ }
+ 
+-#endif  // BUILDFLAG(IS_APPLE)
+-
+-}  // namespace base
++#endif  // BUILDFLAG(IS_APPLE)
++
++#if BUILDFLAG(IS_ALOS)
++base::expected<ProcessMemoryInfo, ProcessUsageError>
++ProcessMetrics::GetMemoryInfo() const {
++  // ALOS exposes peak RSS through getrusage, but not current per-process RSS.
++  return base::unexpected(ProcessUsageError::kSystemError);
++}
++#endif
++
++}  // namespace base
+diff --git a/base/process/memory.cc b/base/process/memory.cc
+--- a/base/process/memory.cc
++++ b/base/process/memory.cc
+@@ -23,8 +23,12 @@
+ #include "partition_alloc/page_allocator.h"  // nogncheck
+ #endif
+ 
+-#if BUILDFLAG(IS_WIN)
+-#include <windows.h>
++#if BUILDFLAG(IS_ALOS)
++#include <new>
++#endif
++
++#if BUILDFLAG(IS_WIN)
++#include <windows.h>
+ #else
+ #include <unistd.h>
+ #endif  // BUILDFLAG(IS_WIN)
+@@ -75,6 +79,20 @@
+   return false;
+ #endif
+ }
+-}  // namespace internal
+-
+-}  // namespace base
++}  // namespace internal
++
++#if BUILDFLAG(IS_ALOS)
++void EnableTerminationOnOutOfMemory() {
++  std::set_new_handler([] {
++    if (!internal::ReleaseAddressSpaceReservation()) {
++      TerminateBecauseOutOfMemory(0);
++    }
++  });
++}
++
++void EnableTerminationOnHeapCorruption() {
++  // The ALOS libc does not expose an allocator mode to enable at startup.
++}
++#endif
++
++}  // namespace base

@@ -1,6 +1,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <limits.h>
 #include <malloc.h>
 #include <math.h>
@@ -43,6 +44,20 @@ int main(void) {
   errno = 0;
   CHECK(isnan(ldexpf(NAN, 8)) && errno == 0);
   CHECK(isinf(ldexpf(INFINITY, INT_MIN)));
+  errno = EDOM;
+  CHECK(bits(ldexpf(1.0f, -149)) == 1 && errno == EDOM);
+  CHECK(bits(ldexpf(0x1p-149f, 0)) == 1 && errno == EDOM);
+  errno = 0;
+  CHECK(bits(ldexpf(3.0f, -150)) == 2 && errno == ERANGE);
+  uint32_t saved_mxcsr;
+  __asm__ volatile("stmxcsr %0" : "=m"(saved_mxcsr));
+  uint32_t round_down = (saved_mxcsr & ~0x603fu) | 0x2000u;
+  __asm__ volatile("ldmxcsr %0" :: "m"(round_down));
+  errno = 0;
+  float overflow = ldexpf(1.0f, 128);
+  int overflow_errno = errno;
+  __asm__ volatile("ldmxcsr %0" :: "m"(saved_mxcsr));
+  CHECK(overflow == FLT_MAX && overflow_errno == ERANGE);
 
   struct alos_malloc_stats before, during, after;
   CHECK(alos_malloc_get_stats(&before) == 0);

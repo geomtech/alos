@@ -1,0 +1,18 @@
+diff --git a/third_party/sqlite/sqlite3_shim_fixups.h b/third_party/sqlite/sqlite3_shim_fixups.h
+--- a/third_party/sqlite/sqlite3_shim_fixups.h
++++ b/third_party/sqlite/sqlite3_shim_fixups.h
+@@ -7,6 +7,14 @@
+ // This file contains various fixups for the amalgamated SQLite code.
+ // It is intended to be included in sqlite3_shim.c only.
+ 
++#if defined(__ALOS__)
++#include <alloca.h>
++#include <limits.h>
++#ifndef SQLITE_MAX_PATHLEN
++#define SQLITE_MAX_PATHLEN PATH_MAX
++#endif
++#endif  // defined(__ALOS__)
++
+ #if defined(SQLITE_OMIT_COMPILEOPTION_DIAGS)
+ // When SQLITE_OMIT_COMPILEOPTION_DIAGS is defined, sqlite3.h emits macros
+ // instead of declarations for sqlite3_compileoption_{get,used}().

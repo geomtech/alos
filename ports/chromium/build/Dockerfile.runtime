@@ -7,6 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (//build/toolchain/linux:clang_x64) pour les generateurs et outils du build,
 # qui interroge pkg-config pour GLib. Rien de ceci n'entre dans le sysroot ALOS.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libglib2.0-dev \
+    pkg-config libglib2.0-dev gperf \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /root/env

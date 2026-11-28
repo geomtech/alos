@@ -1,0 +1,21 @@
+diff --git a/base/base_paths.cc b/base/base_paths.cc
+--- a/base/base_paths.cc
++++ b/base/base_paths.cc
+@@ -79,9 +79,14 @@
+     case DIR_HOME:
+       *result = GetHomeDir();
+       return true;
+-    case base::DIR_SRC_TEST_DATA_ROOT:
+-      // This is only used by tests and overridden by each platform.
+-      NOTREACHED();
++    case base::DIR_SRC_TEST_DATA_ROOT:
++#if BUILDFLAG(IS_ALOS)
++      // An installed ALOS executable has no Chromium source checkout.
++      return false;
++#else
++      // This is only used by tests and overridden by each platform.
++      NOTREACHED();
++#endif
+ #if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_IOS)
+     case DIR_OUT_TEST_DATA_ROOT:
+       // On most platforms test binaries are run directly from the build-output

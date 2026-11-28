@@ -1,0 +1,34 @@
+diff --git a/third_party/zlib/BUILD.gn b/third_party/zlib/BUILD.gn
+--- a/third_party/zlib/BUILD.gn
++++ b/third_party/zlib/BUILD.gn
+@@ -423,6 +423,9 @@ static_library("minizip") {
+     # Mac, Android and the BSDs don't have fopen64, ftello64, or fseeko64. We
+     # use fopen, ftell, and fseek instead on these systems.
+     defines = [ "USE_FILE32API" ]
++  } else if (is_alos) {
++    # ALOS already uses a 64-bit off_t for fseeko and ftello.
++    defines = [ "MINIZIP_FOPEN_NO_64" ]
+   }
+ 
+   deps = [ ":zlib" ]
+diff --git a/third_party/zlib/contrib/minizip/skipset.h b/third_party/zlib/contrib/minizip/skipset.h
+--- a/third_party/zlib/contrib/minizip/skipset.h
++++ b/third_party/zlib/contrib/minizip/skipset.h
+@@ -232,8 +232,16 @@ void set_start(set_t *set) {
+     set_grow(set, set->head, 1, 1); // one link back to head for an empty set
+     *(unsigned char *)&set->head->key = 137;    // set id
+     set->depth = 0;
++#if defined(__ALOS__)
++    struct timespec now;
++    ui64_t ticks = clock_gettime(CLOCK_MONOTONIC, &now) == 0
++                      ? (ui64_t)now.tv_nsec
++                      : 0;
++#else
++    ui64_t ticks = (ui64_t)clock();
++#endif
+     set_seed(&set->gen, ((ui64_t)(ptrdiff_t)set << 32) ^
+-                        ((ui64_t)time(NULL) << 12) ^ clock(), 0);
++                        ((ui64_t)time(NULL) << 12) ^ ticks, 0);
+     set->ran = 1;
+ }
+ 

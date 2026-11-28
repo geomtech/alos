@@ -15,9 +15,11 @@
 #include "syscall.h"
 #include "../arch/x86_64/xstate.h"
 #include "../arch/x86_64/cpu.h"
+#include "../arch/x86_64/smp.h"
 #include "tls.h"
 #include "thread_lifecycle.h"
 #include "../fs/pipe.h"
+#include "../fs/file_lock.h"
 #include "native_network_cleanup.h"
 
 /* Fonction ASM pour sauter vers un thread user (premier switch) */
@@ -39,9 +41,17 @@ static void timeout_remove(thread_t *thread) {
 }
 
 /* Run queues par priorité */
-static thread_t *g_run_queues[THREAD_PRIORITY_COUNT] = {NULL};
+typedef struct {
+  thread_t *head;
+  thread_t *tail;
+} run_queue_t;
+
+static run_queue_t g_run_queues[THREAD_PRIORITY_COUNT];
 static spinlock_t g_scheduler_lock;
 
+/* Thread Ring 3 préempté sur le BSP, à publier pour les AP une fois sa pile
+ * quittée (accédé uniquement par le BSP, IF=0). */
+static thread_t *g_bsp_publish;
 /* Liste des threads en sleep */
 static thread_t *g_sleep_queue = NULL;
 static spinlock_t g_sleep_lock;
@@ -71,6 +81,49 @@ extern void task_entry_point(void);
 /* Forward declarations */
 static thread_priority_t scheduler_nice_to_priority(int8_t nice);
 static uint32_t scheduler_get_time_slice(thread_t *thread);
+
+static run_queue_t *scheduler_run_queue(thread_priority_t priority) {
+  return &g_run_queues[priority < THREAD_PRIORITY_COUNT
+                           ? priority : THREAD_PRIORITY_NORMAL];
+}
+
+static void scheduler_unlink_nolock(thread_t *thread) {
+  run_queue_t *queue = scheduler_run_queue(thread->priority);
+  if (thread->sched_prev) thread->sched_prev->sched_next = thread->sched_next;
+  else queue->head = thread->sched_next;
+  if (thread->sched_next) thread->sched_next->sched_prev = thread->sched_prev;
+  else queue->tail = thread->sched_prev;
+  thread->sched_next = NULL;
+  thread->sched_prev = NULL;
+  thread->on_runqueue = 0;
+}
+
+static void scheduler_link_nolock(thread_t *thread, bool front) {
+  run_queue_t *queue = scheduler_run_queue(thread->priority);
+  if (front) {
+    thread->sched_prev = NULL;
+    thread->sched_next = queue->head;
+    if (queue->head) queue->head->sched_prev = thread;
+    else queue->tail = thread;
+    queue->head = thread;
+  } else {
+    thread->sched_next = NULL;
+    thread->sched_prev = queue->tail;
+    if (queue->tail) queue->tail->sched_next = thread;
+    else queue->head = thread;
+    queue->tail = thread;
+  }
+  thread->on_runqueue = 1;
+}
+
+static void scheduler_set_priority_nolock(thread_t *thread,
+                                          thread_priority_t priority) {
+  bool move = thread->on_runqueue && thread->priority != priority;
+  if (move) scheduler_unlink_nolock(thread);
+  thread->priority = priority;
+  thread->base_priority = priority;
+  if (move) scheduler_link_nolock(thread, false);
+}
 
 static void safe_strcpy(char *dest, const char *src, uint32_t max_len) {
   uint32_t i;
@@ -186,7 +239,7 @@ bool wait_queue_wait_timeout(wait_queue_t *queue,
     return true; /* Assume success if no queue */
   }
 
-  thread_t *thread = g_current_thread;
+  thread_t *thread = thread_current();
   if (!thread) {
     thread_yield();
     return true;
@@ -517,11 +570,6 @@ thread_t *thread_create_user(process_t *proc, const char *name,
     return NULL;
   }
 
-  KLOG_INFO("THREAD", "Creating user thread:");
-  KLOG_INFO("THREAD", name ? name : "<unnamed>");
-  KLOG_INFO_HEX("THREAD", "Entry point: ", entry_point);
-  KLOG_INFO_HEX("THREAD", "User ESP: ", user_rsp);
-
   /* Allouer la structure thread */
   thread_t *thread = (thread_t *)kmalloc(sizeof(thread_t));
   if (!thread) {
@@ -551,7 +599,7 @@ thread_t *thread_create_user(process_t *proc, const char *name,
   thread->should_terminate = 0;
   thread->exited = false;
   thread->exit_status = 0;
-  thread->first_switch = true; /* Premier switch - utiliser jump_to_user */
+  thread->first_switch = true;
 
   /* La stack du thread est la kernel stack (pour les syscalls) */
   thread->stack_base = kernel_stack;
@@ -669,14 +717,6 @@ thread_t *thread_create_user(process_t *proc, const char *name,
 
   thread->rsp = (uint64_t)kstack_top;
 
-  KLOG_INFO_DEC("THREAD", "Created user thread TID: ", thread->tid);
-  KLOG_INFO_HEX("THREAD", "Kernel stack (high): ",
-                (uint32_t)((uint64_t)kernel_stack >> 32));
-  KLOG_INFO_HEX("THREAD",
-                "Kernel stack (low): ", (uint32_t)(uint64_t)kernel_stack);
-  KLOG_INFO_HEX("THREAD", "RSP0 (high): ", (uint32_t)(thread->rsp0 >> 32));
-  KLOG_INFO_HEX("THREAD", "RSP0 (low): ", (uint32_t)thread->rsp0);
-
   if (tls_setup_thread(proc, thread) != 0) {
     KLOG_ERROR("THREAD", "Unable to initialize ELF TLS");
     xstate_destroy(thread->xstate);
@@ -689,12 +729,11 @@ thread_t *thread_create_user(process_t *proc, const char *name,
     kfree(thread);
     return NULL;
   }
-  /* Ajouter au scheduler */
-  scheduler_enqueue(thread);
-
   return thread;
 }
 
+/* Le thread retourne n'est PAS dans le scheduler : l'appelant (fork) l'y
+ * ajoute seulement une fois le processus enfant entierement construit. */
 thread_t *thread_create_user_from_frame(process_t *proc, const char *name,
                                         const interrupt_frame_t *frame,
                                         void *kernel_stack,
@@ -714,14 +753,28 @@ thread_t *thread_create_user_from_frame(process_t *proc, const char *name,
   memcpy(child_frame, frame, sizeof(*child_frame));
   child_frame->rax = 0;
   thread_t *parent = thread_current();
-  vm_munmap(proc, thread->tls_mapping, thread->tls_mapping_size);
+  /* Le TCB clone du parent recoit le TID de l'enfant ; la copie peut rompre
+   * une page COW et echouer (OOM) : tout annuler avant de publier le thread. */
+  uint64_t tid = thread->tid;
+  int tid_error = parent->fs_base
+      ? vmm_copy_to_dir((page_directory_t *)proc->pml4,
+                        parent->fs_base + 24, &tid, sizeof(tid))
+      : 0;
+  if (tid_error)
+    KLOG_ERROR("THREAD", "fork: unable to store child TID in TLS");
+  int unmap_error = vm_munmap(proc, thread->tls_mapping,
+                             thread->tls_mapping_size);
+  if (unmap_error)
+    KLOG_ERROR("THREAD", "fork: unable to release temporary TLS mapping");
+  if (tid_error || unmap_error) {
+    thread_completion_discard(proc, thread);
+    xstate_destroy(thread->xstate);
+    kfree(thread);
+    return NULL;
+  }
   thread->fs_base = parent->fs_base;
   thread->tls_mapping = parent->tls_mapping;
   thread->tls_mapping_size = parent->tls_mapping_size;
-  uint64_t tid = thread->tid;
-  if (thread->fs_base)
-    vmm_copy_to_dir((page_directory_t *)proc->pml4,
-                     thread->fs_base + 24, &tid, sizeof(tid));
   xstate_save(parent->xstate);
   memcpy(thread->xstate, parent->xstate, PAGE_SIZE);
   return thread;
@@ -732,7 +785,7 @@ thread_t *thread_create_user_from_frame(process_t *proc, const char *name,
  * ======================================== */
 
 void thread_exit(int status) {
-  thread_t *thread = g_current_thread;
+  thread_t *thread = thread_current();
 
   if (!thread || thread == g_idle_thread) {
     KLOG_ERROR("THREAD", "Cannot exit idle thread!");
@@ -821,34 +874,32 @@ bool thread_kill(thread_t *thread, int status) {
     scheduler_enqueue(thread);
   }
 
+  /* Un thread Ring 3 en cours sur un AP doit revenir au BSP pour sortir. */
+  uint32_t cpu = thread->smp_cpu;
+  if (cpu != 0) smp_send_resched(cpu);
+
   cpu_restore_flags(flags);
   return true;
 }
 
-thread_t *thread_current(void) { return g_current_thread; }
+thread_t *thread_current(void) {
+  struct smp_cpu *cpu = smp_this_cpu();
+  if (cpu->cpu_id != 0) return cpu->current;
+  return cpu->current ? cpu->current : g_current_thread;
+}
 
 uint32_t thread_get_tid(void) {
-  return g_current_thread ? g_current_thread->tid : 0;
+  thread_t *t = thread_current();
+  return t ? t->tid : 0;
 }
 
 void thread_set_priority(thread_t *thread, thread_priority_t priority) {
   if (!thread || priority >= THREAD_PRIORITY_COUNT)
     return;
 
-  uint32_t flags = cpu_save_flags();
-  cpu_cli();
-
-  thread_priority_t old_priority = thread->priority;
-  thread->priority = priority;
-  thread->base_priority = priority;
-
-  /* Si le thread est dans la run queue, le déplacer */
-  if (thread->state == THREAD_STATE_READY && old_priority != priority) {
-    scheduler_dequeue(thread);
-    scheduler_enqueue(thread);
-  }
-
-  cpu_restore_flags(flags);
+  uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
+  scheduler_set_priority_nolock(thread, priority);
+  spinlock_irqrestore(&g_scheduler_lock, flags);
 }
 
 /* ========================================
@@ -916,27 +967,11 @@ void thread_set_nice(thread_t *thread, int8_t nice) {
   if (nice > THREAD_NICE_MAX)
     nice = THREAD_NICE_MAX;
 
-  uint32_t flags = cpu_save_flags();
-  cpu_cli();
-
+  uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
   thread->nice = nice;
-
-  /* Only recalculate priority if not currently boosted */
-  if (!thread->is_boosted) {
-    thread_priority_t old_priority = thread->priority;
-    thread_priority_t new_priority = scheduler_nice_to_priority(nice);
-
-    thread->priority = new_priority;
-    thread->base_priority = new_priority;
-
-    /* Si le thread est dans la run queue, le déplacer */
-    if (thread->state == THREAD_STATE_READY && old_priority != new_priority) {
-      scheduler_dequeue(thread);
-      scheduler_enqueue(thread);
-    }
-  }
-
-  cpu_restore_flags(flags);
+  if (!thread->is_boosted)
+    scheduler_set_priority_nolock(thread, scheduler_nice_to_priority(nice));
+  spinlock_irqrestore(&g_scheduler_lock, flags);
 }
 
 int8_t thread_get_nice(thread_t *thread) {
@@ -960,13 +995,13 @@ void thread_yield(void) {
 }
 
 void thread_sleep_ticks(uint64_t ticks) {
-  if (!g_current_thread || ticks == 0)
+  thread_t *thread = thread_current();
+  if (!thread || ticks == 0)
     return;
 
   uint64_t flags = cpu_save_flags();
   cpu_cli();
 
-  thread_t *thread = g_current_thread;
   thread->wake_tick = timer_get_ticks() + ticks;
   thread->state = THREAD_STATE_SLEEPING;
 
@@ -1002,7 +1037,8 @@ void thread_sleep_ms(uint32_t ms) {
 }
 
 bool thread_should_exit(void) {
-  return g_current_thread ? (g_current_thread->should_terminate != 0) : false;
+  thread_t *t = thread_current();
+  return t ? (t->should_terminate != 0) : false;
 }
 
 const char *thread_state_name(thread_state_t state) {
@@ -1069,7 +1105,7 @@ void scheduler_init(void) {
 
   /* Initialiser les run queues */
   for (int i = 0; i < THREAD_PRIORITY_COUNT; i++) {
-    g_run_queues[i] = NULL;
+    g_run_queues[i] = (run_queue_t){0};
   }
 
   /* Créer le "thread main" statique qui représente le code kernel actuel
@@ -1143,6 +1179,7 @@ void scheduler_init(void) {
   main_thread->preempt_pending = false;
 
   g_current_thread = main_thread;
+  smp_bsp_set_current(main_thread);
 
   KLOG_INFO("SCHED", "Main thread created (adopts current context)");
 
@@ -1173,10 +1210,17 @@ void scheduler_tick(void) {
 
   uint64_t now = timer_get_ticks();
 
+  /* Millisecondes réelles depuis le tick précédent : l'hôte peut regrouper
+   * les interruptions timer (WHPX : ~64 Hz au lieu de 1000 Hz). */
+  static uint64_t last_tick_ms;
+  uint64_t elapsed = last_tick_ms == 0 ? 1
+                     : (now > last_tick_ms ? now - last_tick_ms : 0);
+  last_tick_ms = now;
+
   /* Comptabilisation unique au tick PIT ; les switches ne l'ajoutent pas
    * une seconde fois. Le temps bloque n'appartient pas au thread. */
   if (g_current_thread && g_current_thread != g_idle_thread) {
-    g_current_thread->cpu_ticks++;
+    g_current_thread->cpu_ticks += elapsed;
   }
 
   /* Réveiller les threads endormis */
@@ -1186,9 +1230,11 @@ void scheduler_tick(void) {
   check_thread_timeouts();
 
   /* Décrémenter le time slice */
-  if (g_current_thread != g_idle_thread &&
-      g_current_thread->time_slice_remaining > 0) {
-    g_current_thread->time_slice_remaining--;
+  if (g_current_thread != g_idle_thread) {
+    if (g_current_thread->time_slice_remaining > elapsed)
+      g_current_thread->time_slice_remaining -= (uint32_t)elapsed;
+    else
+      g_current_thread->time_slice_remaining = 0;
   }
 
   /* Marquer la préemption comme pending si time slice épuisé */
@@ -1202,7 +1248,7 @@ void scheduler_tick(void) {
   uint64_t sched_flags = spinlock_irqsave(&g_scheduler_lock);
 
   for (int pri = THREAD_PRIORITY_IDLE; pri < THREAD_PRIORITY_UI; pri++) {
-    thread_t *thread = g_run_queues[pri];
+    thread_t *thread = g_run_queues[pri].head;
 
     while (thread) {
       thread_t *next = thread->sched_next; /* Save next before we move thread */
@@ -1211,30 +1257,11 @@ void scheduler_tick(void) {
       if (!thread->is_boosted &&
           (now - thread->wait_start_tick) >= THREAD_AGING_THRESHOLD) {
 
-        /* Remove from current queue */
-        if (thread->sched_prev) {
-          thread->sched_prev->sched_next = thread->sched_next;
-        } else {
-          g_run_queues[pri] = thread->sched_next;
-        }
-
-        if (thread->sched_next) {
-          thread->sched_next->sched_prev = thread->sched_prev;
-        }
-
-        /* Boost to UI priority */
+        scheduler_unlink_nolock(thread);
         thread->priority = THREAD_PRIORITY_UI;
         thread->is_boosted = true;
         thread->wait_start_tick = now; /* Reset wait timer */
-
-        /* Insert at head of UI queue */
-        thread->sched_prev = NULL;
-        thread->sched_next = g_run_queues[THREAD_PRIORITY_UI];
-
-        if (g_run_queues[THREAD_PRIORITY_UI]) {
-          g_run_queues[THREAD_PRIORITY_UI]->sched_prev = thread;
-        }
-        g_run_queues[THREAD_PRIORITY_UI] = thread;
+        scheduler_link_nolock(thread, true);
       }
 
       thread = next;
@@ -1248,21 +1275,20 @@ void scheduler_tick(void) {
  * Préemption depuis IRQ (nouveau système)
  * ======================================== */
 
-/* Fonction utilisée par scheduler_preempt pour pick sans lock (déjà pris) */
+/* Fonction utilisée par scheduler_preempt pour pick sans lock (déjà pris).
+ * Le BSP ignore les threads Ring 3 publiés dont l'affinité exclut le CPU 0 ;
+ * un thread non publié nécessite toujours le noyau, donc le BSP. */
 static thread_t *scheduler_pick_next_nolock(void) {
   /* Parcourir les priorités de la plus haute à la plus basse */
   for (int pri = THREAD_PRIORITY_COUNT - 1; pri >= THREAD_PRIORITY_IDLE;
        pri--) {
-    if (g_run_queues[pri]) {
-      thread_t *thread = g_run_queues[pri];
+    for (thread_t *thread = g_run_queues[pri].head; thread;
+         thread = thread->sched_next) {
+      if (thread->smp_user_ready && !(thread->cpu_affinity & 1u)) continue;
 
-      /* Retirer de la queue */
-      g_run_queues[pri] = thread->sched_next;
-      if (thread->sched_next) {
-        thread->sched_next->sched_prev = NULL;
-      }
-      thread->sched_next = NULL;
-      thread->sched_prev = NULL;
+      scheduler_unlink_nolock(thread);
+      thread->smp_user_ready = 0;
+      thread->last_cpu = 0;
 
       return thread;
     }
@@ -1278,21 +1304,15 @@ static void scheduler_enqueue_nolock(thread_t *thread) {
       thread->state == THREAD_STATE_RUNNING)
     return;
 
-  thread_priority_t pri = thread->priority;
-  if (pri >= THREAD_PRIORITY_COUNT) {
-    pri = THREAD_PRIORITY_NORMAL;
-  }
-
-  thread->sched_next = NULL;
-  thread_t *tail = g_run_queues[pri];
-  while (tail && tail->sched_next) tail = tail->sched_next;
-  thread->sched_prev = tail;
-  if (tail) tail->sched_next = thread;
-  else g_run_queues[pri] = thread;
-
-  if (thread->state != THREAD_STATE_RUNNING) {
+  /* Déjà chaîné (réveil concurrent depuis un AP) : ne jamais le chaîner deux
+   * fois, sinon la liste devient circulaire et le parcours ne termine plus. */
+  if (thread->on_runqueue) {
     thread->state = THREAD_STATE_READY;
+    return;
   }
+
+  scheduler_link_nolock(thread, false);
+  thread->state = THREAD_STATE_READY;
 }
 
 uint64_t scheduler_preempt(interrupt_frame_t *frame) {
@@ -1309,7 +1329,7 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
    * - Time slice pas encore épuisé
    * - On est déjà le thread idle
    */
-  if (current->preempt_count > 0) {
+  if (__atomic_load_n(&smp_this_cpu()->preempt_count, __ATOMIC_RELAXED) > 0) {
     /* Marquer comme pending pour plus tard */
     if (current->time_slice_remaining == 0) {
       current->preempt_pending = true;
@@ -1317,7 +1337,8 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
     return 0; /* Pas de préemption */
   }
 
-  if (current->time_slice_remaining > 0 && current != g_idle_thread) {
+  if (current->time_slice_remaining > 0 && current != g_idle_thread &&
+      ((current->cpu_affinity & 1u) || (frame->cs & 3) != 3)) {
     return 0; /* Pas encore épuisé */
   }
 
@@ -1343,8 +1364,7 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
   /* Boost demotion: if current thread was boosted, demote it back */
   if (current->is_boosted) {
     current->is_boosted = false;
-    current->priority = scheduler_nice_to_priority(current->nice);
-    current->base_priority = current->priority;
+    scheduler_set_priority_nolock(current, scheduler_nice_to_priority(current->nice));
   }
 
   /* Remettre le thread actuel dans la run queue */
@@ -1352,6 +1372,9 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
     current->state = THREAD_STATE_READY;
     current->wait_start_tick = now; /* Start aging timer */
     scheduler_enqueue_nolock(current);
+    /* Publié pour les AP seulement après avoir quitté sa pile
+     * (scheduler_finish_switch, appelé par l'assembleur). */
+    if ((frame->cs & 3) == 3) g_bsp_publish = current;
   }
 
   /* CPU accounting: start next thread's run time */
@@ -1363,6 +1386,7 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
   next->state = THREAD_STATE_RUNNING;
   next->preempt_pending = false;
   g_current_thread = next;
+  smp_bsp_set_current(next);
 
   spinlock_unlock(&g_scheduler_lock);
 
@@ -1375,7 +1399,8 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
   xstate_restore(next->xstate);
   wrmsr(0xC0000100, next->fs_base);
   next->first_switch = false;
-  write_cr3(next->owner ? next->owner->cr3 : vmm_get_kernel_cr3());
+  uint64_t next_cr3 = next->owner ? next->owner->cr3 : vmm_get_kernel_cr3();
+  if (read_cr3() != next_cr3) write_cr3(next_cr3);
 
   /* Sauvegarder l'ESP du thread préempté.
    * Le frame pointe vers les registres sauvegardés sur la stack.
@@ -1390,36 +1415,114 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
   return next->rsp;
 }
 
+uint64_t scheduler_preempt_force(interrupt_frame_t *frame) {
+  thread_t *current = g_current_thread;
+  if (!g_scheduler_active || !current ||
+      __atomic_load_n(&smp_this_cpu()->preempt_count, __ATOMIC_RELAXED) > 0)
+    return 0;
+  if ((frame->cs & 3) != 3 && current != g_idle_thread) return 0;
+  uint32_t saved = current->time_slice_remaining;
+  current->time_slice_remaining = 0;
+  uint64_t rsp = scheduler_preempt(frame);
+  if (rsp == 0) current->time_slice_remaining = saved ? saved : 1;
+  return rsp;
+}
+
+void scheduler_finish_switch(void) {
+  thread_t *thread = g_bsp_publish;
+  if (!thread) return;
+  g_bsp_publish = NULL;
+  if (!smp_scheduling_active()) return;
+  spinlock_lock(&g_scheduler_lock);
+  bool queued = thread->state == THREAD_STATE_READY && thread->on_runqueue;
+  if (queued) thread->smp_user_ready = 1;
+  uint32_t affinity = thread->cpu_affinity;
+  spinlock_unlock(&g_scheduler_lock);
+  if (queued) smp_kick_idle_ap(affinity);
+}
+
+static thread_t *scheduler_ap_find_nolock(uint32_t cpu) {
+  uint32_t bit = 1u << cpu;
+  for (int pri = THREAD_PRIORITY_COUNT - 1; pri >= THREAD_PRIORITY_IDLE;
+       pri--) {
+    for (thread_t *t = g_run_queues[pri].head; t; t = t->sched_next) {
+      if (t->smp_user_ready && (t->cpu_affinity & bit))
+        return t;
+    }
+  }
+  return NULL;
+}
+
+/* Appelé par un AP avec IF=0 ; le BSP n'attend jamais un AP sous ce verrou. */
+thread_t *scheduler_ap_pick(uint32_t cpu, thread_t *current) {
+  if (cpu == 0 || cpu >= 32) return NULL;
+  spinlock_lock(&g_scheduler_lock);
+  thread_t *thread = scheduler_ap_find_nolock(cpu);
+  if (current) {
+    if (thread && current->is_boosted) {
+      current->is_boosted = false;
+      scheduler_set_priority_nolock(current, scheduler_nice_to_priority(current->nice));
+    }
+    if (thread && thread->priority < current->priority) thread = NULL;
+    if (!thread) current->time_slice_remaining = scheduler_get_time_slice(current);
+  }
+  if (thread) {
+    if (!current) smp_ap_mark_running(cpu);
+    scheduler_unlink_nolock(thread);
+    thread->smp_user_ready = 0;
+    thread->smp_cpu = cpu;
+    thread->last_cpu = cpu;
+    thread->state = THREAD_STATE_RUNNING;
+    thread->first_switch = false;
+    thread->run_start_tick = timer_get_ticks();
+    thread->context_switches++;
+    thread->time_slice_remaining = scheduler_get_time_slice(thread);
+    thread->preempt_pending = false;
+  }
+  spinlock_unlock(&g_scheduler_lock);
+  return thread;
+}
+
+void scheduler_ap_requeue(thread_t *thread, bool eligible) {
+  spinlock_lock(&g_scheduler_lock);
+  if (thread->is_boosted) {
+    thread->is_boosted = false;
+    scheduler_set_priority_nolock(thread, scheduler_nice_to_priority(thread->nice));
+  }
+  thread->smp_cpu = 0;
+  thread->state = THREAD_STATE_READY;
+  thread->wait_start_tick = timer_get_ticks();
+  scheduler_enqueue_nolock(thread);
+  thread->smp_user_ready = eligible ? 1 : 0;
+  spinlock_unlock(&g_scheduler_lock);
+}
+
 /* ========================================
  * Contrôle de préemption
  * ======================================== */
 
 void preempt_disable(void) {
-  if (g_current_thread) {
-    g_current_thread->preempt_count++;
-  }
+  struct smp_cpu *cpu = smp_this_cpu();
+  __atomic_add_fetch(&cpu->preempt_count, 1, __ATOMIC_RELAXED);
 }
 
 void preempt_enable(void) {
-  if (!g_current_thread)
-    return;
-
-  if (g_current_thread->preempt_count > 0) {
-    g_current_thread->preempt_count--;
+  struct smp_cpu *cpu = smp_this_cpu();
+  uint32_t count = __atomic_load_n(&cpu->preempt_count, __ATOMIC_RELAXED);
+  if (count > 0) {
+    count = __atomic_sub_fetch(&cpu->preempt_count, 1, __ATOMIC_RELAXED);
   }
 
-  /* Si préemption réactivée et pending, scheduler maintenant */
-  if (g_current_thread->preempt_count == 0 &&
-      g_current_thread->preempt_pending) {
-    g_current_thread->preempt_pending = false;
+  /* Si préemption réactivée et pending sur le BSP, scheduler maintenant */
+  thread_t *cur = thread_current();
+  if (count == 0 && cpu->cpu_id == 0 && cur && cur->preempt_pending) {
+    cur->preempt_pending = false;
     scheduler_schedule();
   }
 }
 
 bool preempt_enabled(void) {
-  if (!g_current_thread)
-    return true;
-  return g_current_thread->preempt_count == 0;
+  return __atomic_load_n(&smp_this_cpu()->preempt_count, __ATOMIC_RELAXED) == 0;
 }
 
 void scheduler_wake_sleeping(void) {
@@ -1449,14 +1552,19 @@ void scheduler_enqueue(thread_t *thread) {
    * (e.g., condvar_broadcast from tcp_handle_packet in IRQ handler) */
   uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
 
-  thread_priority_t pri = thread->priority;
-  if (pri >= THREAD_PRIORITY_COUNT) {
-    pri = THREAD_PRIORITY_NORMAL;
-  }
-
   scheduler_enqueue_nolock(thread);
 
   spinlock_irqrestore(&g_scheduler_lock, flags);
+}
+
+/* La trame initiale est prête et le processus a déjà lié le thread. */
+void scheduler_enqueue_user(thread_t *thread) {
+  uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
+  uint32_t affinity = thread->cpu_affinity;
+  thread->smp_user_ready = 1;
+  scheduler_enqueue_nolock(thread);
+  spinlock_irqrestore(&g_scheduler_lock, flags);
+  smp_kick_idle_ap(affinity);
 }
 
 void scheduler_dequeue(thread_t *thread) {
@@ -1466,55 +1574,9 @@ void scheduler_dequeue(thread_t *thread) {
   /* Use IRQ-safe spinlock for consistency with scheduler_enqueue */
   uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
 
-  thread_priority_t pri = thread->priority;
-  if (pri >= THREAD_PRIORITY_COUNT) {
-    pri = THREAD_PRIORITY_NORMAL;
-  }
-
-  /* Retirer de la liste */
-  if (thread->sched_prev) {
-    thread->sched_prev->sched_next = thread->sched_next;
-  } else if (g_run_queues[pri] == thread) {
-    g_run_queues[pri] = thread->sched_next;
-  }
-
-  if (thread->sched_next) {
-    thread->sched_next->sched_prev = thread->sched_prev;
-  }
-
-  thread->sched_next = NULL;
-  thread->sched_prev = NULL;
+  if (thread->on_runqueue) scheduler_unlink_nolock(thread);
 
   spinlock_irqrestore(&g_scheduler_lock, flags);
-}
-
-/* Sélectionne le prochain thread à exécuter */
-static thread_t *scheduler_pick_next(void) {
-  spinlock_lock(&g_scheduler_lock);
-
-  /* Parcourir les priorités de la plus haute à la plus basse */
-  for (int pri = THREAD_PRIORITY_COUNT - 1; pri >= THREAD_PRIORITY_IDLE;
-       pri--) {
-    if (g_run_queues[pri]) {
-      thread_t *thread = g_run_queues[pri];
-
-      /* Retirer de la queue */
-      g_run_queues[pri] = thread->sched_next;
-      if (thread->sched_next) {
-        thread->sched_next->sched_prev = NULL;
-      }
-      thread->sched_next = NULL;
-      thread->sched_prev = NULL;
-
-      spinlock_unlock(&g_scheduler_lock);
-      return thread;
-    }
-  }
-
-  spinlock_unlock(&g_scheduler_lock);
-
-  /* Aucun thread prêt, retourner le thread idle */
-  return g_idle_thread;
 }
 
 /* Fonction ASM de context switch (définie dans switch.s) */
@@ -1534,15 +1596,21 @@ void scheduler_schedule(void) {
   uint64_t irq_flags = cpu_save_flags();
   cpu_cli();
 
+  spinlock_lock(&g_scheduler_lock);
   thread_t *current = g_current_thread;
-  thread_t *next = scheduler_pick_next();
+  thread_t *next = scheduler_pick_next_nolock();
 
   if (!next) {
     next = g_idle_thread;
   }
 
-  /* Si pas de next ou même thread, rien à faire */
+  /* Si pas de next ou même thread, rien à faire. Le thread courant a pu être
+   * réveillé (READY, remis en file) par un AP pendant qu'il se bloquait : la
+   * sélection l'a retiré de la file, il reprend donc l'exécution. */
   if (!next || next == current) {
+    if (current && current->state == THREAD_STATE_READY)
+      current->state = THREAD_STATE_RUNNING;
+    spinlock_unlock(&g_scheduler_lock);
     cpu_restore_flags(irq_flags);
     return;
   }
@@ -1552,8 +1620,7 @@ void scheduler_schedule(void) {
   /* Boost demotion: if current thread was boosted, demote it back */
   if (current && current->is_boosted) {
     current->is_boosted = false;
-    current->priority = scheduler_nice_to_priority(current->nice);
-    current->base_priority = current->priority;
+    scheduler_set_priority_nolock(current, scheduler_nice_to_priority(current->nice));
   }
 
   /* Remettre le thread actuel dans la run queue s'il est toujours READY/RUNNING
@@ -1562,7 +1629,7 @@ void scheduler_schedule(void) {
                   current->state == THREAD_STATE_READY)) {
     current->state = THREAD_STATE_READY;
     current->wait_start_tick = now; /* Start aging timer */
-    scheduler_enqueue(current);
+    scheduler_enqueue_nolock(current);
   }
 
   /* CPU accounting: start next thread's run time */
@@ -1574,6 +1641,8 @@ void scheduler_schedule(void) {
   next->preempt_pending = false;
   next->state = THREAD_STATE_RUNNING;
   g_current_thread = next;
+  smp_bsp_set_current(next);
+  spinlock_unlock(&g_scheduler_lock);
 
   /* IMPORTANT: Synchroniser current_process avec le thread actuel
    * pour maintenir la compatibilité avec les syscalls qui utilisent
@@ -1628,6 +1697,7 @@ void scheduler_schedule(void) {
   }
   xstate_restore(next->xstate);
   wrmsr(0xC0000100, next->fs_base);
+  if (read_cr3() == new_cr3) new_cr3 = 0;
   if (current) {
     switch_task(&current->rsp, next->rsp, new_cr3);
   } else {
@@ -1652,8 +1722,11 @@ void check_thread_timeouts(void) {
     thread_t *next = thread->timeout_next;
     if (thread->timeout_tick <= deadline) {
       timeout_remove(thread);
-      if (thread->state == THREAD_STATE_BLOCKED && thread->waiting_queue) {
-        wait_queue_remove(thread->waiting_queue, thread);
+      /* Un AP a pu réveiller le thread entre-temps : ne le considérer expiré
+       * (et ne le remettre en file) que s'il était encore dans la file. */
+      wait_queue_t *queue = thread->waiting_queue;
+      if (thread->state == THREAD_STATE_BLOCKED && queue &&
+          wait_queue_remove(queue, thread)) {
         thread->wait_result = -ETIMEDOUT;
         thread->state = THREAD_STATE_READY;
         scheduler_enqueue(thread);
@@ -1700,6 +1773,7 @@ static void reaper_thread_func(void *arg) {
     KLOG_INFO("REAPER", zombie->name);
 
     pipe_thread_cleanup(zombie);
+    file_lock_thread_cleanup(zombie);
     native_network_thread_cleanup(zombie);
 
     /* Si le thread a un processus owner, vérifier s'il faut le nettoyer */
@@ -1909,7 +1983,7 @@ void thread_list_debug(void) {
 
   /* Afficher les threads dans les run queues */
   for (int pri = THREAD_PRIORITY_COUNT - 1; pri >= 0; pri--) {
-    thread_t *thread = g_run_queues[pri];
+    thread_t *thread = g_run_queues[pri].head;
     while (thread) {
       if (thread != g_current_thread) {
         print_thread_info(thread, false);
@@ -1954,8 +2028,19 @@ int thread_get_all_info(void *out_table, int max_entries) {
     RECORD_THREAD(g_current_thread, THREAD_STATE_RUNNING);
   }
 
+  /* Les index d'AP utilisables peuvent etre clairsemes (AP abandonne au
+   * demarrage) : parcourir le masque, pas 1..smp_cpu_count()-1. */
+  uint32_t ap_mask = smp_sched_cpu_mask() & ~1u;
+  for (uint32_t cpu = 1; ap_mask && cpu < SMP_MAX_CPUS; cpu++) {
+    if (!(ap_mask & (1u << cpu))) continue;
+    ap_mask &= ~(1u << cpu);
+    thread_t *t = (thread_t *)smp_cpu_current(cpu);
+    if (t) RECORD_THREAD(t, THREAD_STATE_RUNNING);
+  }
+
+  spinlock_lock(&g_scheduler_lock);
   for (int pri = THREAD_PRIORITY_COUNT - 1; pri >= 0; pri--) {
-    thread_t *t = g_run_queues[pri];
+    thread_t *t = g_run_queues[pri].head;
     while (t && count < max_entries) {
       if (t != g_current_thread) {
         RECORD_THREAD(t, THREAD_STATE_READY);
@@ -1963,6 +2048,7 @@ int thread_get_all_info(void *out_table, int max_entries) {
       t = t->sched_next;
     }
   }
+  spinlock_unlock(&g_scheduler_lock);
 
   thread_t *sleep = g_sleep_queue;
   while (sleep && count < max_entries) {

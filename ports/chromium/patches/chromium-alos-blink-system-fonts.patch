@@ -1,0 +1,125 @@
+diff --git a/skia/BUILD.gn b/skia/BUILD.gn
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -433,6 +433,10 @@
+       sources += skia_ports_freetype_sources
+       sources += skia_ports_fontmgr_custom_sources
+       sources += skia_ports_fontmgr_empty_sources
+       public += skia_ports_fontmgr_empty_public
++      if (is_alos) {
++        sources += skia_ports_fontmgr_directory_sources
++        public += skia_ports_fontmgr_directory_public
++      }
+     }
+     sources += skia_ports_typeface_proxy_sources
+diff --git a/skia/ext/font_utils.cc b/skia/ext/font_utils.cc
+--- a/skia/ext/font_utils.cc
++++ b/skia/ext/font_utils.cc
+@@ -43,6 +43,10 @@
+ #include "third_party/skia/include/ports/SkFontMgr_empty.h"
+ #endif
+ 
++#if BUILDFLAG(IS_ALOS) && defined(SK_FONTMGR_FREETYPE_EMPTY_AVAILABLE)
++#include "third_party/skia/include/ports/SkFontMgr_directory.h"
++#endif
++
+ #include <mutex>
+ 
+ namespace {
+@@ -78,6 +82,8 @@ static sk_sp<SkFontMgr> fontmgr_factory() {
+   return SkFontMgr_New_Fuchsia(std::move(provider));
+ #elif BUILDFLAG(IS_WIN)
+   return SkFontMgr_New_DirectWrite();
++#elif BUILDFLAG(IS_ALOS) && defined(SK_FONTMGR_FREETYPE_EMPTY_AVAILABLE)
++  return SkFontMgr_New_Custom_Directory("/fonts");
+ #elif defined(SK_FONTMGR_FREETYPE_EMPTY_AVAILABLE)
+   return SkFontMgr_New_Custom_Empty();
+ #else
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -1920,7 +1920,8 @@
+     deps += [ "//third_party/blink/renderer/platform/widget/compositing/android_webview" ]
+   }
+ 
+-  if (is_fuchsia) {
++  if (is_fuchsia || is_alos) {
++    # Both platforms use the SkFontMgr implementation here.
+     sources += [ "fonts/fuchsia/font_cache_fuchsia.cc" ]
+   }
+ 
+diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_party/blink/renderer/platform/fonts/font_cache.cc
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -136,7 +136,7 @@ const FontPlatformData* FontCache::SystemFontPlatformData(
+     const FontDescription& font_description) {
+   const AtomicString& family = FontCache::SystemFontFamily();
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || \
+-    BUILDFLAG(IS_IOS)
++    BUILDFLAG(IS_IOS) || BUILDFLAG(IS_ALOS)
+   if (family.empty() || family == font_family_names::kSystemUi)
+     return nullptr;
+ #else
+diff --git a/third_party/blink/renderer/platform/fonts/fuchsia/font_cache_fuchsia.cc b/third_party/blink/renderer/platform/fonts/fuchsia/font_cache_fuchsia.cc
+--- a/third_party/blink/renderer/platform/fonts/fuchsia/font_cache_fuchsia.cc
++++ b/third_party/blink/renderer/platform/fonts/fuchsia/font_cache_fuchsia.cc
+@@ -27,6 +27,7 @@
+ 
+ #include "skia/ext/font_utils.h"
+ #include "third_party/blink/renderer/platform/fonts/font_platform_data.h"
++#include "third_party/skia/include/core/SkTypeface.h"
+ 
+ namespace blink {
+ 
+@@ -57,6 +58,15 @@ const SimpleFontData* FontCache::PlatformFallbackFontForCharacter(
+   sk_sp<SkTypeface> typeface(font_mgr->matchFamilyStyleCharacter(
+       family_name.c_str(), font_description.SkiaFontStyle(), locales.data(),
+       locales.size(), character));
++#if BUILDFLAG(IS_ALOS)
++  // The directory-backed SkFontMgr does not implement character matching.
++  if (!typeface) {
++    typeface = skia::MakeTypefaceFromName(nullptr, font_description.SkiaFontStyle());
++    if (typeface && !typeface->unicharToGlyph(character)) {
++      typeface.reset();
++    }
++  }
++#endif
+   if (!typeface)
+     return nullptr;
+ 
+diff --git a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+--- a/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
++++ b/third_party/blink/renderer/platform/fonts/skia/font_cache_skia.cc
+@@ -53,6 +53,7 @@
+ #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
+ #include "third_party/skia/include/core/SkFontMgr.h"
+ #include "third_party/skia/include/core/SkStream.h"
++#include "third_party/skia/include/core/SkString.h"
+ #include "third_party/skia/include/core/SkTypeface.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -207,6 +208,24 @@ const SimpleFontData* FontCache::GetLastResortFallbackFont(
+                             AlternateFontName::kLastResort);
+   }
+ #endif
++#if BUILDFLAG(IS_ALOS)
++  // The ALOS SkFontMgr scans /fonts without fontconfig, so it resolves
++  // neither generic families nor the Sans/Arial aliases above. Its default
++  // family is the last resort that fontconfig would substitute elsewhere.
++  if (!font_platform_data) {
++    sk_sp<SkTypeface> default_typeface =
++        skia::DefaultFontMgr()->legacyMakeTypeface(
++            nullptr, description.SkiaFontStyle());
++    if (default_typeface) {
++      SkString default_family;
++      default_typeface->getFamilyName(&default_family);
++      const FontFaceCreationParams default_creation_params(
++          AtomicString::FromUTF8(default_family.c_str()));
++      font_platform_data = GetFontPlatformData(
++          description, default_creation_params, AlternateFontName::kLastResort);
++    }
++  }
++#endif
+ 
+   DCHECK(font_platform_data);
+   return FontDataFromFontPlatformData(font_platform_data);

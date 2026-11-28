@@ -1,0 +1,57 @@
+diff --git a/components/variations/proto/study.proto b/components/variations/proto/study.proto
+--- a/components/variations/proto/study.proto
++++ b/components/variations/proto/study.proto
+@@ -230,6 +230,7 @@ message Study {
+     PLATFORM_FUCHSIA = 7;
+     PLATFORM_ANDROID_WEBLAYER = 8;
+     PLATFORM_CHROMEOS_LACROS = 9;
++    PLATFORM_ALOS = 10;
+   }
+ 
+   // Possible form factors Chrome is running on.
+diff --git a/tools/variations/fieldtrial_to_struct.py b/tools/variations/fieldtrial_to_struct.py
+--- a/tools/variations/fieldtrial_to_struct.py
++++ b/tools/variations/fieldtrial_to_struct.py
+@@ -31,6 +31,7 @@
+   sys.path.pop(0)
+ 
+ _platforms = [
++    'alos',
+     'android',
+     'android_weblayer',
+     'android_webview',
+diff --git a/components/variations/client_filterable_state.cc b/components/variations/client_filterable_state.cc
+--- a/components/variations/client_filterable_state.cc
++++ b/components/variations/client_filterable_state.cc
+@@ -53,6 +53,8 @@ Study::Platform ClientFilterableState::GetCurrentPlatform() {
+   return Study::PLATFORM_ANDROID;
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return Study::PLATFORM_FUCHSIA;
++#elif BUILDFLAG(IS_ALOS)
++  return Study::PLATFORM_ALOS;
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_BSD) || BUILDFLAG(IS_SOLARIS)
+   // Default BSD and SOLARIS to Linux to not break those builds, although these
+   // platforms are not officially supported by Chrome.
+diff --git a/components/trusted_vault/trusted_vault_connection_impl.cc b/components/trusted_vault/trusted_vault_connection_impl.cc
+--- a/components/trusted_vault/trusted_vault_connection_impl.cc
++++ b/components/trusted_vault/trusted_vault_connection_impl.cc
+@@ -115,7 +115,7 @@ GetLocalPhysicalDeviceType() {
+   return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_MAC_OS;
+ #elif BUILDFLAG(IS_WIN)
+   return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_WINDOWS;
+-#elif BUILDFLAG(IS_FUCHSIA)
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS)
+   // Not used in Fuchsia.
+   return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_UNKNOWN;
+ #else
+diff --git a/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc b/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc
+--- a/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc
++++ b/components/signin/internal/identity_manager/profile_oauth2_token_service_builder.cc
+@@ -9,6 +9,7 @@
+ #include "build/build_config.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/signin/internal/identity_manager/profile_oauth2_token_service.h"
++#include "components/signin/internal/identity_manager/profile_oauth2_token_service_delegate.h"
+ #include "components/signin/public/base/account_consistency_method.h"
+ #include "components/signin/public/base/device_id_helper.h"
+ #include "components/signin/public/base/signin_client.h"

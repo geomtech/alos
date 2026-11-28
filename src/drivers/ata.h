@@ -1,4 +1,4 @@
-/* src/drivers/ata.h - ATA PIO Mode Driver */
+/* src/drivers/ata.h - ATA driver */
 #ifndef ATA_H
 #define ATA_H
 
@@ -27,6 +27,8 @@
 #define ATA_CMD_READ_PIO_EXT     0x24    /* Read Sectors Ext (48-bit LBA) */
 #define ATA_CMD_WRITE_PIO        0x30    /* Write Sectors (PIO) */
 #define ATA_CMD_WRITE_PIO_EXT    0x34    /* Write Sectors Ext (48-bit LBA) */
+#define ATA_CMD_READ_DMA         0xC8    /* Read DMA (28-bit LBA) */
+#define ATA_CMD_WRITE_DMA        0xCA    /* Write DMA (28-bit LBA) */
 #define ATA_CMD_IDENTIFY         0xEC    /* Identify Device */
 #define ATA_CMD_CACHE_FLUSH      0xE7    /* Cache Flush */
 
@@ -87,7 +89,7 @@ int ata_wait_busy(void);
 int ata_wait_drq(void);
 
 /**
- * Lit des secteurs depuis le disque en mode PIO.
+ * Lit des secteurs depuis le disque en DMA ou PIO.
  * @param lba     Adresse LBA du premier secteur à lire
  * @param count   Nombre de secteurs à lire (1-256, 0 = 256)
  * @param buffer  Buffer de destination (doit être >= count * 512 octets)
@@ -96,7 +98,8 @@ int ata_wait_drq(void);
 int ata_read_sectors(uint32_t lba, uint8_t count, uint8_t* buffer);
 
 /**
- * Écrit des secteurs sur le disque en mode PIO.
+ * Écrit des secteurs sur le disque en DMA ou PIO.
+ * Les données restent éventuellement en cache jusqu'à ata_flush().
  * @param lba     Adresse LBA du premier secteur à écrire
  * @param count   Nombre de secteurs à écrire (1-256, 0 = 256)
  * @param buffer  Buffer source (doit être >= count * 512 octets)

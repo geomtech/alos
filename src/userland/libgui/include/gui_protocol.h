@@ -37,7 +37,8 @@ typedef enum {
   GUI_EVENT_MOUSE_UP,
   GUI_EVENT_KEY_DOWN,
   GUI_EVENT_KEY_UP,
-  GUI_EVENT_CLOSE
+  GUI_EVENT_CLOSE,
+  GUI_EVENT_MOUSE_SCROLL
 } gui_event_type_t;
 
 typedef struct {
@@ -88,6 +89,7 @@ typedef struct {
       uint32_t buttons;
       uint32_t modifiers;
       uint32_t focused;
+      int32_t scroll_y;
     } event;
     struct {
       int32_t code;

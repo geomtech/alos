@@ -1,0 +1,369 @@
+diff --git a/content/shell/browser/shell_platform_delegate_aura.cc b/content/shell/browser/shell_platform_delegate_aura.cc
+--- a/content/shell/browser/shell_platform_delegate_aura.cc
++++ b/content/shell/browser/shell_platform_delegate_aura.cc
+@@ -5,6 +5,7 @@
+ #include "content/shell/browser/shell_platform_delegate.h"
+ 
+ #include "base/containers/contains.h"
++#include "build/build_config.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/shell/browser/shell.h"
+@@ -13,10 +14,293 @@
+ #include "ui/aura/window.h"
+ #include "ui/aura/window_event_dispatcher.h"
+ 
++#if BUILDFLAG(IS_ALOS)
++#include <algorithm>
++#include <utility>
++
++#include "base/memory/raw_ptr.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "content/public/browser/navigation_controller.h"
++#include "ui/aura/client/focus_change_observer.h"
++#include "ui/aura/client/focus_client.h"
++#include "ui/aura/window_delegate.h"
++#include "ui/aura/window_observer.h"
++#include "ui/base/hit_test.h"
++#include "ui/compositor/paint_recorder.h"
++#include "ui/events/event.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/render_text.h"
++#include "url/gurl.h"
++#endif
++
+ namespace content {
+ 
++#if BUILDFLAG(IS_ALOS)
++namespace {
++
++constexpr int kToolbarHeight = 40;
++constexpr int kButtonWidth = 34;
++constexpr int kControlHeight = 28;
++constexpr int kPadding = 6;
++
++class NavigationBar final : public aura::WindowDelegate,
++                            public aura::WindowObserver,
++                            public aura::client::FocusChangeObserver {
++ public:
++  NavigationBar(Shell* shell, aura::Window* root) : shell_(shell), root_(root) {
++    address_->SetColor(SkColorSetRGB(24, 38, 51));
++    address_->set_selection_color(SK_ColorWHITE);
++    address_->set_selection_background_focused_color(SkColorSetRGB(39, 100, 160));
++    address_->SetCursorEnabled(false);
++    window_.set_owned_by_parent(false);
++    window_.Init(ui::LAYER_TEXTURED);
++    root_->AddChild(&window_);
++    root_->AddObserver(this);
++    aura::client::GetFocusClient(root_)->AddObserver(this);
++    window_.Show();
++    Layout();
++  }
++
++  ~NavigationBar() override {
++    aura::client::GetFocusClient(root_)->RemoveObserver(this);
++    root_->RemoveObserver(this);
++  }
++
++  void Layout() {
++    const gfx::Size size = root_->bounds().size();
++    const int height = std::min(size.height(), kToolbarHeight);
++    window_.SetBounds(gfx::Rect(0, 0, size.width(), height));
++
++    aura::Window* content = shell_->web_contents()->GetNativeView();
++    if (content->parent() == root_) {
++      content->SetBounds(
++          gfx::Rect(0, height, size.width(), size.height() - height));
++      root_->StackChildAtTop(&window_);
++    }
++  }
++
++  void UpdateAddress(const GURL& url) {
++    if (!window_.HasFocus())
++      address_->SetText(base::UTF8ToUTF16(url.spec()));
++    Repaint();
++  }
++
++  void Repaint() { window_.SchedulePaintInRect(gfx::Rect(window_.bounds().size())); }
++
++ private:
++  gfx::Rect HistoryBounds(int direction) const {
++    int x = kPadding + (direction > 0 ? kButtonWidth + kPadding : 0);
++    return gfx::Rect(x, kPadding, kButtonWidth, kControlHeight);
++  }
++
++  gfx::Rect AddressBounds() const {
++    const int x = HistoryBounds(1).right() + kPadding;
++    return gfx::Rect(x, kPadding,
++                     std::max(0, window_.bounds().width() - x - kPadding),
++                     kControlHeight);
++  }
++
++  bool CanNavigate(int offset) const {
++    return shell_->web_contents()->GetController().CanGoToOffset(offset);
++  }
++
++  void FocusPage() { shell_->web_contents()->Focus(); }
++
++  void Navigate(int offset) {
++    if (CanNavigate(offset)) {
++      shell_->GoBackOrForward(offset);
++      FocusPage();
++    }
++  }
++
++  void OpenAddress() {
++    std::string input = base::UTF16ToUTF8(address_->text());
++    base::TrimWhitespaceASCII(input, base::TRIM_ALL, &input);
++    if (input.empty())
++      return;
++    GURL url(input);
++    if (input.find("://") == std::string::npos && !url.SchemeIs("about"))
++      url = GURL("https://" + input);
++    if (url.is_valid() && (url.SchemeIsHTTPOrHTTPS() || url.SchemeIs("about"))) {
++      FocusPage();
++      shell_->LoadURL(url);
++    }
++  }
++
++  void ReplaceSelection(std::u16string_view replacement) {
++    const gfx::Range range = address_->selection();
++    std::u16string text(address_->text());
++    text.replace(range.GetMin(), range.length(), replacement);
++    address_->SetText(std::move(text));
++    address_->SetCursorPosition(range.GetMin() + replacement.size());
++  }
++
++  void OnMouseEvent(ui::MouseEvent* event) override {
++    if (event->changed_button_flags() != ui::EF_LEFT_MOUSE_BUTTON)
++      return;
++    const gfx::Point point = event->location();
++    if (event->type() == ui::EventType::kMousePressed) {
++      if (AddressBounds().Contains(point)) {
++        const bool already_focused = window_.HasFocus();
++        window_.Focus();
++        if (already_focused)
++          address_->MoveCursorToPoint(point, event->IsShiftDown());
++        else
++          address_->SelectAll(false);
++        Repaint();
++      } else if (HistoryBounds(-1).Contains(point)) {
++        pressed_history_ = -1;
++      } else if (HistoryBounds(1).Contains(point)) {
++        pressed_history_ = 1;
++      }
++    } else if (event->type() == ui::EventType::kMouseReleased) {
++      const int offset = std::exchange(pressed_history_, 0);
++      if (offset && HistoryBounds(offset).Contains(point))
++        Navigate(offset);
++    }
++    event->SetHandled();
++  }
++
++  void OnKeyEvent(ui::KeyEvent* event) override {
++    if (event->type() != ui::EventType::kKeyPressed)
++      return;
++
++    const auto select = event->IsShiftDown() ? gfx::SELECTION_RETAIN
++                                             : gfx::SELECTION_NONE;
++    switch (event->key_code()) {
++      case ui::VKEY_RETURN:
++        OpenAddress();
++        break;
++      case ui::VKEY_ESCAPE:
++        FocusPage();
++        break;
++      case ui::VKEY_A:
++        if (event->IsControlDown()) {
++          address_->SelectAll(false);
++          break;
++        }
++        [[fallthrough]];
++      default: {
++        const char16_t character = event->GetCharacter();
++        if (character >= 0x20 && character != 0x7f &&
++            !event->IsControlDown() && !event->IsAltDown()) {
++          ReplaceSelection(std::u16string_view(&character, 1));
++        }
++        break;
++      }
++      case ui::VKEY_LEFT:
++      case ui::VKEY_RIGHT:
++        address_->MoveCursor(event->IsControlDown() ? gfx::WORD_BREAK
++                                                    : gfx::CHARACTER_BREAK,
++                             event->key_code() == ui::VKEY_LEFT ? gfx::CURSOR_LEFT
++                                                               : gfx::CURSOR_RIGHT,
++                             select);
++        break;
++      case ui::VKEY_HOME:
++      case ui::VKEY_END:
++        address_->MoveCursor(gfx::LINE_BREAK,
++                             event->key_code() == ui::VKEY_HOME ? gfx::CURSOR_LEFT
++                                                               : gfx::CURSOR_RIGHT,
++                             select);
++        break;
++      case ui::VKEY_BACK:
++      case ui::VKEY_DELETE:
++        if (address_->selection().is_empty()) {
++          const size_t caret = address_->selection().end();
++          const size_t other = address_->IndexOfAdjacentGrapheme(
++              caret, event->key_code() == ui::VKEY_BACK ? gfx::CURSOR_BACKWARD
++                                                       : gfx::CURSOR_FORWARD);
++          address_->SelectRange(gfx::Range(caret, other));
++        }
++        ReplaceSelection(u"");
++        break;
++    }
++    event->SetHandled();
++    Repaint();
++  }
++
++  void OnWindowFocused(aura::Window* gained, aura::Window* lost) override {
++    if (gained == &window_ || lost == &window_) {
++      const bool focused = gained == &window_;
++      address_->set_focused(focused);
++      address_->SetCursorEnabled(focused);
++      if (!focused)
++        UpdateAddress(shell_->web_contents()->GetVisibleURL());
++      Repaint();
++    }
++  }
++
++  void OnWindowBoundsChanged(aura::Window* window,
++                             const gfx::Rect& old_bounds,
++                             const gfx::Rect& new_bounds,
++                             ui::PropertyChangeReason reason) override {
++    Layout();
++  }
++
++  void OnPaint(const ui::PaintContext& context) override {
++    const gfx::Rect bounds(window_.bounds().size());
++    ui::PaintRecorder recorder(context, bounds.size());
++    gfx::Canvas* canvas = recorder.canvas();
++    canvas->FillRect(bounds, SkColorSetRGB(231, 237, 243));
++    for (int offset : {-1, 1}) {
++      const gfx::Rect button = HistoryBounds(offset);
++      canvas->FillRect(button, SkColorSetRGB(245, 248, 251));
++      const gfx::Point center = button.CenterPoint();
++      const gfx::Point tip(center.x() + offset * 5, center.y());
++      const SkColor color = CanNavigate(offset) ? SkColorSetRGB(23, 44, 65)
++                                                : SkColorSetRGB(134, 148, 161);
++      canvas->DrawLine(gfx::Point(center.x() - offset * 6, center.y()), tip,
++                       color);
++      canvas->DrawLine(tip, gfx::Point(center.x(), center.y() - 5), color);
++      canvas->DrawLine(tip, gfx::Point(center.x(), center.y() + 5), color);
++    }
++
++    const gfx::Rect address_bounds = AddressBounds();
++    canvas->FillRect(address_bounds, SK_ColorWHITE);
++    canvas->DrawRect(gfx::RectF(address_bounds),
++                     window_.HasFocus() ? SkColorSetRGB(39, 100, 160)
++                                        : SkColorSetRGB(168, 183, 196));
++    gfx::Rect text_bounds = address_bounds;
++    text_bounds.Inset(gfx::Insets::VH(1, 7));
++    address_->SetDisplayRect(text_bounds);
++    address_->Draw(canvas);
++  }
++
++  gfx::Size GetMinimumSize() const override { return {}; }
++  std::optional<gfx::Size> GetMaximumSize() const override { return {}; }
++  void OnBoundsChanged(const gfx::Rect&, const gfx::Rect&) override {}
++  gfx::NativeCursor GetCursor(const gfx::Point&) override { return {}; }
++  int GetNonClientComponent(const gfx::Point&) const override { return HTCLIENT; }
++  bool ShouldDescendIntoChildForEventHandling(aura::Window*,
++                                             const gfx::Point&) override {
++    return true;
++  }
++  bool CanFocus() override { return true; }
++  void OnCaptureLost() override { pressed_history_ = 0; }
++  void OnDeviceScaleFactorChanged(float, float) override {}
++  void OnWindowDestroying(aura::Window*) override {}
++  void OnWindowDestroyed(aura::Window*) override {}
++  void OnWindowTargetVisibilityChanged(bool) override {}
++  bool HasHitTestMask() const override { return false; }
++  void GetHitTestMask(SkPath*) const override {}
++
++  const raw_ptr<Shell> shell_;
++  const raw_ptr<aura::Window> root_;
++  std::unique_ptr<gfx::RenderText> address_ = gfx::RenderText::CreateRenderText();
++  aura::Window window_{this};
++  int pressed_history_ = 0;
++};
++
++}  // namespace
++#endif  // BUILDFLAG(IS_ALOS)
++
+ struct ShellPlatformDelegate::ShellData {
+   gfx::NativeWindow window;
++#if BUILDFLAG(IS_ALOS)
++  std::unique_ptr<NavigationBar> navigation_bar;
++#endif
+ };
+ 
+ struct ShellPlatformDelegate::PlatformData {
+@@ -45,6 +329,12 @@
+   platform_->aura->ResizeWindow(initial_size);
+ 
+   shell_data.window = platform_->aura->host()->window();
++#if BUILDFLAG(IS_ALOS)
++  if (!Shell::ShouldHideToolbar()) {
++    shell_data.navigation_bar =
++        std::make_unique<NavigationBar>(shell, shell_data.window);
++  }
++#endif
+ }
+ 
+ gfx::NativeWindow ShellPlatformDelegate::GetNativeWindow(Shell* shell) {
+@@ -65,6 +355,12 @@
+     parent->AddChild(content);
+ 
+   content->Show();
++#if BUILDFLAG(IS_ALOS)
++  if (auto& bar = shell_data_map_.at(shell).navigation_bar) {
++    bar->Layout();
++    shell->web_contents()->Focus();
++  }
++#endif
+ }
+ 
+ void ShellPlatformDelegate::ResizeWebContent(Shell* shell,
+@@ -74,9 +370,19 @@
+ 
+ void ShellPlatformDelegate::EnableUIControl(Shell* shell,
+                                             UIControl control,
+-                                            bool is_enabled) {}
++                                            bool is_enabled) {
++#if BUILDFLAG(IS_ALOS)
++  if (auto& bar = shell_data_map_.at(shell).navigation_bar)
++    bar->Repaint();
++#endif
++}
+ 
+-void ShellPlatformDelegate::SetAddressBarURL(Shell* shell, const GURL& url) {}
++void ShellPlatformDelegate::SetAddressBarURL(Shell* shell, const GURL& url) {
++#if BUILDFLAG(IS_ALOS)
++  if (auto& bar = shell_data_map_.at(shell).navigation_bar)
++    bar->UpdateAddress(url);
++#endif
++}
+ 
+ void ShellPlatformDelegate::SetIsLoading(Shell* shell, bool loading) {}
+ 
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -491,6 +491,12 @@
+         "browser/shell_platform_delegate_aura.cc",
+         "browser/shell_web_contents_view_delegate_aura.cc",
+       ]
++      if (is_alos) {
++        deps += [
++          "//ui/compositor",
++          "//ui/gfx",
++        ]
++      }
+     }
+   } else {
+     sources -= [

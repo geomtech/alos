@@ -2,11 +2,13 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/alos_shm.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -174,14 +176,24 @@ int main(void) {
   CHECK(close(received) == 0);
 
   CHECK(send_right(pair[0], file, "R", 1) == 1);
-  int occupied[32], count = 0, fd;
-  while ((fd = dup(STDOUT_FILENO)) >= 0 && count < 32) occupied[count++] = fd;
-  CHECK(errno == EMFILE && count > 0);
+  struct rlimit limit;
+  CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur > 0 &&
+        limit.rlim_cur <= SIZE_MAX / sizeof(int));
+  size_t capacity = (size_t)limit.rlim_cur, count = 0;
+  int *occupied = malloc(capacity * sizeof(*occupied));
+  CHECK(occupied != NULL);
+  while (count < capacity) {
+    int fd = dup(STDOUT_FILENO);
+    if (fd < 0) break;
+    occupied[count++] = fd;
+  }
+  CHECK(errno == EMFILE && count > 0 && count < capacity);
   CHECK(receive_right(pair[1], &received, bytes, 1, 0) == -1 && errno == EMFILE);
   CHECK(close(occupied[--count]) == 0);
   CHECK(receive_right(pair[1], &received, bytes, 1, 0) == 1 && bytes[0] == 'R');
   CHECK(close(received) == 0);
   while (count) CHECK(close(occupied[--count]) == 0);
+  free(occupied);
   CHECK(send_right(pair[0], file, "D", 1) == 1);
   struct iovec iov = {bytes, 1};
   struct msghdr discard = {0};

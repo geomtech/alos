@@ -1,0 +1,34 @@
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -818,6 +818,16 @@ void Shell::LoadProgressChanged(double progress) {
+ }
+ #endif
+ 
++#if BUILDFLAG(IS_ALOS)
++void Shell::DidStartNavigation(NavigationHandle* navigation) {
++  if (!navigation->IsInPrimaryMainFrame() || navigation->IsSameDocument()) {
++    return;
++  }
++  VLOG(1) << "ALOS content_shell: navigation start "
++          << url::Origin::Create(navigation->GetURL()).Serialize();
++}
++#endif
++
+ void Shell::TitleWasSet(NavigationEntry* entry) {
+   if (entry)
+     g_platform->SetTitle(this, entry->GetTitle());
+diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
+--- a/content/shell/browser/shell.h
++++ b/content/shell/browser/shell.h
+@@ -211,6 +211,10 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+ 
+   Shell(std::unique_ptr<WebContents> web_contents, bool should_set_delegate);
+ 
++#if BUILDFLAG(IS_ALOS)
++  void DidStartNavigation(NavigationHandle* navigation) override;
++#endif
++
+   // Helper to create a new Shell given a newly created WebContents.
+   static Shell* CreateShell(std::unique_ptr<WebContents> web_contents,
+                             const gfx::Size& initial_size,

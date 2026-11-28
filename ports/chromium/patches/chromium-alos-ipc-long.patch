@@ -1,0 +1,28 @@
+diff --git a/ipc/ipc_message_utils.h b/ipc/ipc_message_utils.h
+--- a/ipc/ipc_message_utils.h
++++ b/ipc/ipc_message_utils.h
+@@ -207,10 +207,10 @@ struct COMPONENT_EXPORT(IPC) ParamTraits<unsigned int> {
+ //      very few IPCs that cross this boundary.
+ //   2) We also need to keep it for Linux for two reasons: int64_t is typedef'd
+ //      to long, and gfx::PluginWindow is long and is used in one GPU IPC.
+-//   3) Android 64 bit and Fuchsia also have int64_t typedef'd to long.
++//   3) Android 64 bit, Fuchsia and ALOS also have int64_t typedef'd to long.
+ // Since we want to support Android 32<>64 bit IPC, as long as we don't have
+ // these traits for 32 bit ARM then that'll catch any errors.
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_FUCHSIA) ||                                              \
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS) ||                          \
+     (BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_64_BITS))
+ template <>
+diff --git a/ipc/ipc_message_utils.cc b/ipc/ipc_message_utils.cc
+--- a/ipc/ipc_message_utils.cc
++++ b/ipc/ipc_message_utils.cc
+@@ -399,7 +399,7 @@
+ }
+ 
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_FUCHSIA) ||                                              \
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS) ||                          \
+     (BUILDFLAG(IS_ANDROID) && defined(ARCH_CPU_64_BITS))
+ void ParamTraits<long>::Log(const param_type& p, std::string* l) {
+   l->append(base::NumberToString(p));
