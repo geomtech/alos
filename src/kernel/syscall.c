@@ -2260,12 +2260,16 @@ static void syscall_dispatch_one(syscall_regs_t *regs) {
                       (int)regs->rdx, (int)regs->r10, (int)regs->r8,
                       (int64_t)regs->r9);
     preempt_enable();
+    if ((int64_t)result < 0)
+      vm_log_failure("mmap", (int64_t)result, regs->rdi, regs->rsi,
+                     (regs->rdx << 32) | (uint32_t)regs->r10);
     break;
 
   case SYS_MUNMAP:
     preempt_disable();
     result = vm_munmap(process_current(), regs->rdi, regs->rsi);
     preempt_enable();
+    vm_log_failure("munmap", (int64_t)result, regs->rdi, regs->rsi, 0);
     break;
 
   case SYS_MPROTECT:
@@ -2273,6 +2277,7 @@ static void syscall_dispatch_one(syscall_regs_t *regs) {
     result = vm_mprotect(process_current(), regs->rdi, regs->rsi,
                           (int)regs->rdx);
     preempt_enable();
+    vm_log_failure("mprotect", (int64_t)result, regs->rdi, regs->rsi, regs->rdx);
     break;
 
   case SYS_MADVISE:
@@ -2280,6 +2285,7 @@ static void syscall_dispatch_one(syscall_regs_t *regs) {
     result = vm_madvise(process_current(), regs->rdi, regs->rsi,
                         (int)regs->rdx);
     preempt_enable();
+    vm_log_failure("madvise", (int64_t)result, regs->rdi, regs->rsi, regs->rdx);
     break;
 
   /* Socket syscalls */

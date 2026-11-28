@@ -17,6 +17,8 @@ int vm_map_image_file(struct process *process, const char *path,
                       uint64_t address, uint64_t memory_size,
                       uint64_t file_offset, uint64_t file_size, int prot);
 int vm_munmap(struct process *process, uint64_t address, uint64_t length);
+void vm_log_failure(const char *op, int64_t error, uint64_t address,
+                    uint64_t length, uint64_t arg);
 int vm_mprotect(struct process *process, uint64_t address, uint64_t length,
                  int prot);
 int vm_madvise(struct process *process, uint64_t address, uint64_t length,

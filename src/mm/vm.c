@@ -486,6 +486,33 @@ static bool has_external_mapping(process_t *process, uint64_t start,
   return cursor < end && vmm_first_occupied_end(dir, cursor, end) != 0;
 }
 
+/* Journal des échecs mmap/munmap/mprotect/madvise (64 premiers) : un
+ * allocateur comme PartitionAlloc transforme un refus en arrêt « out of
+ * memory » sans dire quel appel a échoué. */
+void vm_log_failure(const char *op, int64_t error, uint64_t address,
+                    uint64_t length, uint64_t arg) {
+  static uint32_t logged;
+  if (error >= 0 || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 64)
+    return;
+  char line[160];
+  char *p = line;
+  const char *digits = "0123456789abcdef";
+  for (const char *q = op; *q; q++) *p++ = *q;
+  const char *labels[4] = {" err=-", " addr=0x", " len=0x", " arg=0x"};
+  uint64_t values[4] = {(uint64_t)-error, address, length, arg};
+  for (int i = 0; i < 4; i++) {
+    for (const char *q = labels[i]; *q; q++) *p++ = *q;
+    char tmp[20];
+    int n = 0;
+    uint64_t v = values[i];
+    uint64_t base = i == 0 ? 10 : 16;
+    do { tmp[n++] = digits[v % base]; v /= base; } while (v);
+    while (n) *p++ = tmp[--n];
+  }
+  *p = 0;
+  KLOG_WARN("VM", line);
+}
+
 int64_t vm_mmap(process_t *process, uint64_t address, uint64_t length,
                  int prot, int flags, int fd, int64_t offset) {
   if (!process || !process->pml4) return -EINVAL;
@@ -700,8 +727,7 @@ bool vm_try_ap_mprotect(process_t *process, uint64_t address, uint64_t length,
     return false;
   int error = protection_valid(prot, true);
   if (error) {
-    *out_result = error;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   if (!spinlock_trylock(&process->vm_lock)) return false;
   page_directory_t *dir = (page_directory_t *)process->pml4;
@@ -720,8 +746,11 @@ bool vm_try_ap_mprotect(process_t *process, uint64_t address, uint64_t length,
     spinlock_unlock(&process->vm_lock);
     return false;
   }
-  *out_result = protect_mmap_locked(process, dir, address, end, prot, false);
+  int result = protect_mmap_locked(process, dir, address, end, prot, false);
   spinlock_unlock(&process->vm_lock);
+  /* Échec : le BSP refait l'appel (sans effet partiel ici) et le journalise. */
+  if (result < 0) return false;
+  *out_result = result;
   return true;
 }
 
@@ -766,19 +795,16 @@ bool vm_try_ap_mmap_anon(process_t *process, uint64_t address, uint64_t length,
   int supported = MAP_PRIVATE | MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED |
                   MAP_FIXED_NOREPLACE | MAP_NORESERVE | MAP_JIT;
   if (flags & ~supported) {
-    *out_result = -ENOTSUP;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   bool jit = (flags & MAP_JIT) != 0;
   int error = protection_valid(prot, jit);
   if (error) {
-    *out_result = error;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   if ((flags & (MAP_PRIVATE | MAP_SHARED)) != MAP_PRIVATE ||
       !length || length > USER_MMAP_END - USER_MMAP_BASE) {
-    *out_result = -EINVAL;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   uint64_t size = PAGE_ALIGN_UP(length);
   if (jit && size > ALOS_JIT_MAX_BYTES) return false; /* laisser le BSP logger */
@@ -810,8 +836,7 @@ bool vm_try_ap_mmap_anon(process_t *process, uint64_t address, uint64_t length,
   if (!mapped) {
     spinlock_unlock(&process->vm_lock);
     kfree(area);
-    *out_result = -ENOMEM;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   area->start = mapped;
   area->end = mapped + size;
