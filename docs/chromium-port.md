@@ -155,8 +155,10 @@ ABI `main` sans tirer un CRT ou des headers de l'hote.
   echeances absolues realtime/monotonic, once, keys et destructeurs.
   Join conserve un resultat kernel independant du thread libere par le reaper.
   Detach reclaim la stack gardee et le descripteur ; TLS/errno sont nettoyes.
-- Heap verrouille par futex, alignement malloc 16 octets, allocations alignees
-  et controles d'overflow. Init/fini arrays, cxa_atexit/cxa_thread_atexit et
+- Heap a classes de tailles (96 classes jusqu'a 256 KiB, listes LIFO O(1),
+  arenes mmap de 4 MiB, mmap dedie au-dela), verrou futex a trois etats
+  (`futex_wake` seulement en cas de contention), alignement malloc 16 octets,
+  allocations alignees et controles d'overflow ; teste par `malloc-test`. Init/fini arrays, cxa_atexit/cxa_thread_atexit et
   destructeurs des keys pthread sont reels.
 - Errno POSIX est utilise par les nouvelles APIs. Les anciennes wrappers
   ne sont pas toutes homogenisees. Pas encore de pthread cancellation,
@@ -2334,6 +2336,17 @@ try {
   ldexp ERANGE) : corriges et revalides dans la suite `-Runtime -Fleet`.
 - Options socket (TOS, multicast...) : constantes presentes, `setsockopt` -> ENOPROTOOPT ;
   `connect()` non bloquant bloque ~ le temps de l'ARP (borne ~1 s) ; `getpeereid` -> ENOTSUP.
+
+### Reactivite SMP et allocateur (2026-11-28)
+
+Sous WHPX (4 vCPU), jw.org passe de 187,6 s a 129,3 s jusqu'au premier
+affichage apres les changements de `docs/SMP.md` (futex parques sur les AP,
+migration vers les AP inactifs, ATA sur IRQ). L'echantillonnage `kprof` du
+RIP montre ensuite qu'environ 70 % du CPU utilisateur de content_shell etait
+dans l'ancien `malloc` libc (`use_partition_alloc_as_malloc=false`). Le
+nouvel allocateur ne profite a Chromium qu'apres un relink de content_shell
+avec la nouvelle `libc.a` (`test-vm.ps1` pour la libc, puis
+`build-chromium.ps1`).
 
 ### Prochaines etapes, dans l'ordre
 

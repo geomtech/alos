@@ -302,10 +302,44 @@ bilan de la période et les douze entrées les plus coûteuses
 (`sys <numéro ALOS>` ou `exc <vecteur>`). Sans l'option, le coût se limite à
 deux `rdtsc` et quelques additions atomiques par entrée.
 
+Le même rapport échantillonne le RIP Ring 3 à chaque tick (BSP en Ring 3 et
+timer des AP), par paquets de 256 octets, comme un `perf top` minimal : les
+seize lignes `rip 0x…` les plus fréquentes se résolvent avec
+`addr2line -f -e <binaire>`. C'est ce qui a montré que l'ancien `malloc`
+de la libc (liste first-fit, fusion à chaque `free`, `futex_wake` à chaque
+déverrouillage) occupait environ 70 % du CPU utilisateur de content_shell.
+
+## Chemins rendus aux AP (novembre 2026)
+
+- **Futex parqués sur l'AP** (`futex_park_ap`) : `FUTEX_WAIT` ne passe plus
+  par le BSP. L'AP relit la valeur sous `g_futex_lock`, publie le contexte
+  Ring 3 du thread puis le met dans la file du slot. `FUTEX_WAKE` (AP ou BSP)
+  remet la trame dans la file globale via `scheduler_wake_user_frame` et
+  réveille un AP inactif ; le BSP n'est sollicité que si un attendeur dort
+  sur une pile noyau. Les délais expirent dans `scheduler_tick`.
+- **Le BSP sert d'abord le travail qui lui est réservé** : à priorité égale,
+  un thread sans `smp_user_ready` passe avant une trame exécutable par un AP,
+  et une trame est laissée aux AP tant qu'un AP est inactif (réveil IPI).
+- **Migration après blocage** (`smp_bsp_syscall_exit`) : un thread qui a
+  dormi dans un appel servi par le BSP repart sur un AP inactif, comme
+  `select_idle_sibling` sous Linux.
+- **ATA sur IRQ 14** : le DMA dort sur une waitqueue (2 s au plus) au lieu
+  d'attendre en boucle avec les IRQ masquées ; repli sur le polling si l'IRQ
+  n'arrive jamais.
+- **Héritage de priorité** : `scheduler_change_priority` retire et réinsère
+  le thread ; modifier `priority` d'un thread chaîné corrompait la file.
+
+Mesures WHPX (PC d'Alexy, 4 vCPU, jw.org, navigation -> premier affichage) :
+187,6 s avant, 129,3 s après (-31 %) ; `onload` 435,5 s -> 395,4 s. Le BSP
+passe de 85 % en Ring 3 à 94 % inactif, AP1/AP2 de 16 %/1,7 % à 41 %/33 %.
+Les transferts restants sont dominés par `get_event`, les fautes `#PF` sur
+fichier, `native_poll`, `ipc_accept`/`ipc_recv`.
+
 ## Limites connues
 
-- Les E/S, les fautes sur fichiers et les appels bloquants restent sur le
-  BSP, qui reçoit également les IRQ des périphériques.
+- Les E/S, les fautes sur fichiers et les appels bloquants (sauf
+  `FUTEX_WAIT`) restent sur le BSP, qui reçoit également les IRQ des
+  périphériques.
 - Le BSP attend activement les acquittements TLB. PCID reste à implémenter.
 - 16 CPU au maximum ; CPU supposés homogènes (CPUID/XSAVE, MTRR laissés par
   le firmware).
