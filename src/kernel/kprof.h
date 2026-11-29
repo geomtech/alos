@@ -46,6 +46,20 @@ enum kprof_fault_kind {
   KPROF_PF_KINDS
 };
 void kprof_fault(enum kprof_fault_kind kind);
+
+/* Événements de l'ordonnanceur du BSP et attente des transferts. */
+enum kprof_event {
+  KPROF_EV_RESCHED,        /* IPI de reschedule reçue par le BSP */
+  KPROF_EV_RESCHED_SWITCH, /* ... suivie d'un changement de thread */
+  KPROF_EV_RESCHED_KERNEL, /* ... ignorée : BSP en noyau d'un autre thread */
+  KPROF_EV_RESCHED_PREEMPT,/* ... ignorée : préemption désactivée */
+  KPROF_EV_WAIT_50US,      /* transfert pris en charge en moins de 50 us */
+  KPROF_EV_WAIT_500US,
+  KPROF_EV_WAIT_2MS,
+  KPROF_EV_WAIT_LONG,      /* 2 ms ou plus */
+  KPROF_EVENTS
+};
+void kprof_event(enum kprof_event event);
 void kprof_init(void);
 bool kprof_enabled(void);
 

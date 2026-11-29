@@ -825,7 +825,10 @@ uint64_t smp_bsp_resched(struct interrupt_frame *f) {
   if (!apic_is_active() &&
       __atomic_exchange_n(&pic_kick_req, 0, __ATOMIC_SEQ_CST))
     bsp_pic_kick();
-  return scheduler_preempt_force(f);
+  kprof_event(KPROF_EV_RESCHED);
+  uint64_t rsp = scheduler_preempt_force(f);
+  if (rsp) kprof_event(KPROF_EV_RESCHED_SWITCH);
+  return rsp;
 }
 
 /* Sortie d'un appel système natif du BSP : un thread dont l'affinité exclut le

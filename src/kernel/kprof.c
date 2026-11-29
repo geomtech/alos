@@ -30,6 +30,8 @@ static struct kprof_slot d[KPROF_SLOTS]; /* seul le thread kprof l'utilise */
 static bool enabled;
 static uint64_t ap_last[SMP_MAX_CPUS][2];
 static uint64_t faults[KPROF_PF_KINDS], faults_last[KPROF_PF_KINDS];
+static uint64_t events[KPROF_EVENTS], events_last[KPROF_EVENTS];
+static uint64_t cycles_per_us;
 
 /* Histogramme des RIP Ring 3 par tranche de 256 octets (table ouverte,
  * clés posées par CAS, vidée à chaque relevé), façon `perf top`. */
@@ -86,6 +88,12 @@ void kprof_handoff(uint32_t slot, uint64_t wait_cycles, uint64_t svc_cycles) {
   if (slot >= KPROF_SLOTS) return;
   struct kprof_slot *s = &slots[slot];
   __atomic_add_fetch(&s->handoffs, 1, __ATOMIC_RELAXED);
+  uint64_t per_us = cycles_per_us;
+  if (per_us) {
+    uint64_t us = wait_cycles / per_us;
+    kprof_event(us < 50 ? KPROF_EV_WAIT_50US : us < 500 ? KPROF_EV_WAIT_500US
+                : us < 2000 ? KPROF_EV_WAIT_2MS : KPROF_EV_WAIT_LONG);
+  }
   __atomic_add_fetch(&s->wait_cycles, wait_cycles, __ATOMIC_RELAXED);
   __atomic_add_fetch(&s->svc_cycles, svc_cycles, __ATOMIC_RELAXED);
 }
@@ -103,6 +111,11 @@ void kprof_bsp_tick(int mode) {
 void kprof_fault(enum kprof_fault_kind kind) {
   if ((unsigned)kind < KPROF_PF_KINDS)
     __atomic_add_fetch(&faults[kind], 1, __ATOMIC_RELAXED);
+}
+
+void kprof_event(enum kprof_event event) {
+  if ((unsigned)event < KPROF_EVENTS)
+    __atomic_add_fetch(&events[event], 1, __ATOMIC_RELAXED);
 }
 
 bool kprof_enabled(void) { return enabled; }
@@ -128,6 +141,7 @@ static uint64_t cycles_to_us(uint64_t cycles, uint64_t per_ms) {
 static void kprof_dump(void) {
   uint64_t ms = timer_get_uptime_ms();
   uint64_t per_ms = ms > ms0 ? (kprof_rdtsc() - tsc0) / (ms - ms0) : 0;
+  cycles_per_us = per_ms / 1000;
   for (uint32_t i = 0; i < KPROF_SLOTS; i++) {
     struct kprof_slot now = slots[i];
     d[i].calls = now.calls - last[i].calls;
@@ -177,6 +191,19 @@ static void kprof_dump(void) {
     p = put_str(p, end, " "); p = put_str(p, end, fault_names[k]);
     p = put_str(p, end, " "); p = put_u64(p, end, now - faults_last[k]);
     faults_last[k] = now;
+  }
+  *p = 0;
+  klog(LOG_INFO, "KPROF", line);
+  static const char *const event_names[KPROF_EVENTS] = {
+      "resched", "switch", "busy_kernel", "no_preempt",
+      "wait<50us", "<500us", "<2ms", ">=2ms"};
+  p = line;
+  p = put_str(p, end, "ev");
+  for (int k = 0; k < KPROF_EVENTS; k++) {
+    uint64_t now = __atomic_load_n(&events[k], __ATOMIC_RELAXED);
+    p = put_str(p, end, " "); p = put_str(p, end, event_names[k]);
+    p = put_str(p, end, " "); p = put_u64(p, end, now - events_last[k]);
+    events_last[k] = now;
   }
   *p = 0;
   klog(LOG_INFO, "KPROF", line);

@@ -1,5 +1,6 @@
 /* src/kernel/thread.c - Thread Management Implementation */
 #include "thread.h"
+#include "kprof.h"
 #include "futex.h"
 #include "display.h"
 #include "../arch/x86_64/gdt.h"
@@ -1444,10 +1445,15 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
 
 uint64_t scheduler_preempt_force(interrupt_frame_t *frame) {
   thread_t *current = g_current_thread;
-  if (!g_scheduler_active || !current ||
-      __atomic_load_n(&smp_this_cpu()->preempt_count, __ATOMIC_RELAXED) > 0)
+  if (!g_scheduler_active || !current) return 0;
+  if (__atomic_load_n(&smp_this_cpu()->preempt_count, __ATOMIC_RELAXED) > 0) {
+    kprof_event(KPROF_EV_RESCHED_PREEMPT);
     return 0;
-  if ((frame->cs & 3) != 3 && current != g_idle_thread) return 0;
+  }
+  if ((frame->cs & 3) != 3 && current != g_idle_thread) {
+    kprof_event(KPROF_EV_RESCHED_KERNEL);
+    return 0;
+  }
   uint32_t saved = current->time_slice_remaining;
   current->time_slice_remaining = 0;
   uint64_t rsp = scheduler_preempt(frame);
