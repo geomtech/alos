@@ -117,7 +117,7 @@ int64_t native_socket_read(open_file_description_t *d, void *buffer,
         uint64_t irq_flags = spinlock_irqsave(NULL);
         if (s->recv_count) {
             uint64_t n = count < s->recv_count ? count : s->recv_count;
-            uint16_t capacity = tcp_recv_capacity(s);
+            uint32_t capacity = tcp_recv_capacity(s);
             const uint8_t *storage = tcp_recv_storage(s);
             uint64_t first = capacity - s->recv_tail;
             if (first > n) first = n;
@@ -131,12 +131,13 @@ int64_t native_socket_read(open_file_description_t *d, void *buffer,
                 break;
             }
             if (!(flags & ALOS_MSG_PEEK)) {
-                uint16_t old_window = s->window;
+                uint32_t old_window = s->window;
                 s->recv_tail = (s->recv_tail + n) % capacity;
                 s->recv_count -= n;
                 s->window = capacity - s->recv_count;
                 if (s->state == TCP_STATE_ESTABLISHED &&
-                    (!old_window || !s->recv_count || n >= capacity / 4))
+                    (!old_window || !s->recv_count || n >= capacity / 4 ||
+                     (old_window < capacity / 2 && s->window >= capacity / 2)))
                     tcp_send_packet(s,TCP_FLAG_ACK,NULL,0);
             }
             result = (int64_t)n;

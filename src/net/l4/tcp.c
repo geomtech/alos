@@ -152,6 +152,7 @@ static void tcp_init_socket(tcp_socket_t* sock)
     sock->seq = 0;
     sock->ack = 0;
     sock->window = 8192;  /* Fenêtre par défaut */
+    sock->rcv_wscale = 0;
     sock->flags = 0;
     sock->active_recv_buffer = NULL;
     sock->recv_head = 0;
@@ -383,6 +384,7 @@ tcp_socket_t* tcp_listen(uint16_t port)
     sock->seq = 0;
     sock->ack = 0;
     sock->window = 8192;
+    sock->rcv_wscale = 0;
     sock->flags = 0;
     for (int i = 0; i < 4; i++) {
         sock->remote_ip[i] = 0;
@@ -545,7 +547,12 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
     
     /* MSS explicite sur les SYN natifs : évite le repli IPv4 à 536 octets. */
     bool advertise_mss = sock->native_posix && (flags & TCP_FLAG_SYN);
-    int header_len = TCP_HEADER_SIZE + (advertise_mss ? 4 : 0);
+    /* Window scale seulement sur notre SYN d'ouverture active : un SYN-ACK ne
+     * peut le proposer que si le SYN du pair l'a fait. */
+    bool advertise_wscale = advertise_mss && !(flags & TCP_FLAG_ACK) &&
+                            sock->active_recv_buffer;
+    int header_len = TCP_HEADER_SIZE + (advertise_mss ? 4 : 0) +
+                     (advertise_wscale ? 4 : 0);
     enum { TCP_IPV4_MSS = 1460 };
     uint8_t buffer[TCP_HEADER_SIZE + TCP_IPV4_MSS];
     
@@ -563,7 +570,10 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
     tcp->seq_num = htonl(sock->seq);
     tcp->ack_num = htonl(sock->ack);
     tcp->data_offset_flags = htons(tcp_make_data_offset_flags(header_len, flags));
-    tcp->window_size = htons(sock->window);
+    /* Le champ d'un SYN n'est jamais mis à l'échelle (RFC 7323, 2.2). */
+    uint32_t window = (flags & TCP_FLAG_SYN) ? sock->window
+                                             : sock->window >> sock->rcv_wscale;
+    tcp->window_size = htons(window > 0xffff ? 0xffff : (uint16_t)window);
     tcp->checksum = 0;  /* Calculé après */
     tcp->urgent_ptr = 0;
     
@@ -572,6 +582,12 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
         buffer[TCP_HEADER_SIZE + 1] = 4;
         buffer[TCP_HEADER_SIZE + 2] = TCP_IPV4_MSS >> 8;
         buffer[TCP_HEADER_SIZE + 3] = TCP_IPV4_MSS & 0xff;
+    }
+    if (advertise_wscale) {
+        buffer[TCP_HEADER_SIZE + 4] = 1; /* NOP */
+        buffer[TCP_HEADER_SIZE + 5] = 3; /* window scale */
+        buffer[TCP_HEADER_SIZE + 6] = 3;
+        buffer[TCP_HEADER_SIZE + 7] = TCP_RCV_WSCALE;
     }
     if (len) memcpy(buffer + header_len, payload, (size_t)len);
     
@@ -644,6 +660,23 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
 /* ===========================================
  * Réception et machine à états
  * =========================================== */
+
+/* L'option window scale (type 3) figure-t-elle dans ces options ? */
+static bool tcp_has_wscale(const uint8_t* options, int length)
+{
+    int i = 0;
+    while (i < length) {
+        uint8_t kind = options[i];
+        if (kind == 0) break;           /* fin des options */
+        if (kind == 1) { i++; continue; } /* NOP */
+        if (i + 1 >= length) break;
+        uint8_t size = options[i + 1];
+        if (size < 2 || i + size > length) break;
+        if (kind == 3 && size == 3) return true;
+        i += size;
+    }
+    return false;
+}
 
 static void tcp_copy_recv(tcp_socket_t* sock, const uint8_t* data,
                           unsigned length, unsigned capacity)
@@ -833,6 +866,12 @@ void tcp_handle_packet(ipv4_header_t* ip_hdr, uint8_t* data, int len)
                     (TCP_FLAG_SYN | TCP_FLAG_ACK) &&
                 ack_num == sock->seq) {
                 sock->ack = seq_num + 1;
+                /* L'échelle ne s'applique que si le SYN-ACK la porte aussi. */
+                sock->rcv_wscale =
+                    sock->active_recv_buffer &&
+                    tcp_has_wscale(data + TCP_HEADER_SIZE,
+                                   header_len - TCP_HEADER_SIZE)
+                        ? TCP_RCV_WSCALE : 0;
                 if (!tcp_send_packet(sock, TCP_FLAG_ACK, NULL, 0)) {
                     sock->socket_error = EHOSTUNREACH;
                     sock->state = TCP_STATE_CLOSED;
@@ -1154,6 +1193,7 @@ tcp_socket_t* tcp_socket_create(void)
     sock->seq = 0;
     sock->ack = 0;
     sock->window = 8192;
+    sock->rcv_wscale = 0;
     sock->flags = 0;
     sock->recv_head = 0;
     sock->recv_tail = 0;
@@ -1256,6 +1296,7 @@ int tcp_connect_start(tcp_socket_t* sock, const uint8_t remote_ip[4],
     sock->read_shutdown = false;
     sock->write_shutdown = false;
     sock->window = tcp_recv_capacity(sock);
+    sock->rcv_wscale = 0;
     sock->state = TCP_STATE_SYN_SENT;
 
     if (!tcp_send_packet(sock, TCP_FLAG_SYN, NULL, 0)) {
@@ -1287,7 +1328,7 @@ int tcp_recv(tcp_socket_t* sock, uint8_t* buf, int len)
     
     /* Lire autant de données que possible (non-bloquant) */
     int read = 0;
-    uint16_t capacity = tcp_recv_capacity(sock);
+    uint32_t capacity = tcp_recv_capacity(sock);
     const uint8_t* storage = tcp_recv_storage(sock);
     while (read < len && sock->recv_count > 0) {
         buf[read] = storage[sock->recv_tail];
