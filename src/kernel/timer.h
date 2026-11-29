@@ -161,4 +161,7 @@ void timestamp_print_now(void);
  */
 void timer_enable_scheduling(void);
 
+/* Attente active avant HLT des CPU inoccupés (cycles TSC, voir thread.c). */
+extern uint64_t g_idle_poll_cycles;
+
 #endif /* TIMER_H */

@@ -23,6 +23,9 @@ static volatile uint64_t g_timer_ticks = 0;
  * repli sur g_timer_ticks. */
 static uint64_t g_tsc_base = 0;
 static uint64_t g_tsc_per_ms = 0;
+/* Durée d'attente active avant HLT pour un CPU inoccupé (cycles TSC, 0 sans
+ * TSC constant). Lu par la boucle idle des AP (smp_entry.s). */
+uint64_t g_idle_poll_cycles = 0;
 static volatile uint64_t g_clock_last_ms = 0;
 
 /* Fréquence actuelle du timer en Hz */
@@ -239,6 +242,8 @@ void timer_init(uint32_t frequency)
         if (per_ms) {
             g_tsc_base = read_tsc();
             g_tsc_per_ms = per_ms;
+            /* 200 us, la valeur par défaut de guest_halt_poll_ns (Linux). */
+            g_idle_poll_cycles = per_ms / 5;
             KLOG_INFO_DEC("TIMER", "TSC clock (kHz): ", (uint32_t)per_ms);
         } else {
             KLOG_WARN("TIMER", "TSC calibration failed, using timer IRQ count");

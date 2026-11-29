@@ -100,8 +100,13 @@ static void scheduler_unlink_nolock(thread_t *thread) {
   thread->on_runqueue = 0;
 }
 
+/* Incrémenté à chaque thread rendu prêt et exécutable sur le BSP : la boucle
+ * idle du BSP le surveille pendant son attente active. */
+static volatile uint64_t g_bsp_ready_seq;
+
 static void scheduler_link_nolock(thread_t *thread, bool front) {
   run_queue_t *queue = scheduler_run_queue(thread->priority);
+  if (thread->cpu_affinity & 1u) g_bsp_ready_seq++;
   if (front) {
     thread->sched_prev = NULL;
     thread->sched_next = queue->head;
@@ -1093,8 +1098,21 @@ static void idle_thread_func(void *arg) {
   (void)arg;
   KLOG_INFO("IDLE", "Idle thread started, enabling interrupts");
   for (;;) {
+    /* Attente active avant HLT, comme cpuidle-haltpoll sous Linux : dans une
+     * VM, réveiller un vCPU arrêté par une IPI coûte une sortie vers
+     * l'hyperviseur et un réordonnancement de l'hôte, alors qu'un vCPU qui
+     * tourne prend l'interruption tout de suite. Les AP confient sans cesse
+     * des appels au BSP : la plupart arrivent pendant cette fenêtre. */
+    uint64_t seq = g_bsp_ready_seq;
+    uint64_t start = kprof_rdtsc();
+    bool woken = false;
+    __asm__ volatile("sti" ::: "memory");
+    while (kprof_rdtsc() - start < g_idle_poll_cycles) {
+      if (g_bsp_ready_seq != seq) { woken = true; break; }
+      __asm__ volatile("pause");
+    }
     /* Enable interrupts and halt until next IRQ */
-    __asm__ volatile("sti; hlt");
+    if (!woken) __asm__ volatile("sti; hlt");
 
     /* After waking from hlt (IRQ occurred), check if another thread is ready.
      * This is necessary because the IRQ handler (e.g., keyboard) may have
