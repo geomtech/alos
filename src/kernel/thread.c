@@ -1889,10 +1889,6 @@ static void reaper_thread_func(void *arg) {
 
         proc_log_last_thread_exited(proc->pid);
 
-        /* Marquer le processus comme zombie AVANT de réveiller les threads en
-         * attente (process_join/waitpid), pour qu'ils voient un état cohérent
-         * dès leur réveil. */
-        proc->state = PROCESS_STATE_ZOMBIE;
         display_release_if_owner(proc->pid);
 
         /* Chaque processus possède sa table, mais les descriptions ouvertes
@@ -1923,6 +1919,12 @@ static void reaper_thread_func(void *arg) {
           proc->stack_base = NULL;
         }
 
+        /* ZOMBIE seulement une fois le nettoyage fini, juste avant de réveiller
+         * process_join/waitpid. Plus tôt, le nettoyage (fermeture de
+         * fichiers, E/S disque) pouvait dormir : waitpid voyait alors un
+         * zombie sans thread, libérait le processus, et ce reaper continuait
+         * sur la mémoire libérée (#GP dans smp_dir_in_use_remote). */
+        proc->state = PROCESS_STATE_ZOMBIE;
         proc_log_waking_parent(proc->pid);
         if (process_complete_exit(proc)) {
           orphan_process = proc;
