@@ -105,4 +105,14 @@ void arp_cache_add(uint8_t* ip, uint8_t* mac);
  */
 bool arp_cache_lookup(uint8_t* ip, uint8_t* mac_out);
 
+/**
+ * Met en attente un paquet IPv4 dont le prochain saut n'a pas encore d'adresse
+ * MAC, puis envoie une requête ARP. Le paquet part dès la réponse, comme la
+ * file « unres » des voisins sous Linux, au lieu d'être perdu (une requête
+ * DNS perdue coûtait 250 ms de retransmission).
+ */
+void arp_queue_packet(struct NetInterface* netif, uint8_t* next_hop,
+                      uint8_t* dest_ip, uint8_t protocol,
+                      const uint8_t* payload, int payload_len);
+
 #endif /* NET_ARP_H */

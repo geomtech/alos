@@ -617,22 +617,14 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
     
     /* Résoudre le MAC via ARP cache */
     if (!arp_cache_lookup(next_hop, dest_mac)) {
-        /* Pas dans le cache - envoyer une requête ARP */
-        KLOG_WARN("TCP", "ARP resolution pending");
-        
-        /* Envoyer une requête ARP */
-        arp_send_request(netif, next_hop);
-        /* La couche appelante peut reessayer une fois l'ARP resolu. */
+        /* MAC inconnue : le segment part à la réponse ARP. Cette pile ne
+         * retransmet pas, un segment perdu ici ne serait jamais renvoyé. */
+        arp_queue_packet(netif, next_hop, sock->remote_ip, IP_PROTO_TCP,
+                         buffer, header_len + len);
+    } else if (!ipv4_send_packet(netif, dest_mac, sock->remote_ip,
+                                 IP_PROTO_TCP, buffer, header_len + len)) {
         return false;
     }
-    
-    /* === Log debug === */
-    KLOG_DEBUG("TCP", "Sending packet");
-    
-    /* === Envoyer via IPv4 === */
-    if (!ipv4_send_packet(netif, dest_mac, sock->remote_ip, IP_PROTO_TCP,
-                          buffer, header_len + len))
-        return false;
     
     /* === Incrémenter SEQ après envoi === */
     /* SYN et FIN consomment chacun 1 numéro de séquence */

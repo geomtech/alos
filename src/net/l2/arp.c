@@ -5,6 +5,10 @@
 #include "ethernet.h"
 #include "../utils.h"
 #include "../../kernel/klog.h"
+#include "../../kernel/sync.h"
+#include "../../kernel/timer.h"
+#include "../../include/string.h"
+#include "../l3/ipv4.h"
 
 /* ========================================
  * Cache ARP
@@ -92,6 +96,94 @@ void arp_cache_add(uint8_t* ip, uint8_t* mac)
     arp_cache[0].valid = true;
 
     KLOG_WARN("ARP", "Cache full, replaced entry 0");
+}
+
+/* ========================================
+ * Paquets en attente de résolution
+ * ======================================== */
+
+/* Comme unres_qlen sous Linux : quelques paquets par voisin non résolu. */
+#define ARP_PENDING_MAX     16
+#define ARP_PENDING_BYTES   1500
+#define ARP_PENDING_TTL_MS  3000
+
+typedef struct {
+    bool          used;
+    uint8_t       next_hop[4];
+    uint8_t       dest_ip[4];
+    uint8_t       protocol;
+    uint16_t      length;
+    uint64_t      queued_at;
+    NetInterface* netif;
+    uint8_t       data[ARP_PENDING_BYTES];
+} arp_pending_t;
+
+static arp_pending_t arp_pending[ARP_PENDING_MAX];
+/* Pris depuis l'IRQ réseau (réponse ARP) comme depuis les appels système. */
+static spinlock_t arp_pending_lock;
+
+void arp_queue_packet(NetInterface* netif, uint8_t* next_hop, uint8_t* dest_ip,
+                      uint8_t protocol, const uint8_t* payload, int payload_len)
+{
+    if (!next_hop || !dest_ip || !payload || payload_len <= 0 ||
+        payload_len > ARP_PENDING_BYTES)
+        return;
+    uint64_t now = timer_get_ticks();
+    uint64_t flags = spinlock_irqsave(&arp_pending_lock);
+    arp_pending_t* slot = NULL;
+    arp_pending_t* oldest = &arp_pending[0];
+    for (int i = 0; i < ARP_PENDING_MAX; i++) {
+        arp_pending_t* p = &arp_pending[i];
+        if (p->used && now - p->queued_at > ARP_PENDING_TTL_MS) p->used = false;
+        if (!p->used) { if (!slot) slot = p; continue; }
+        if (p->queued_at < oldest->queued_at) oldest = p;
+    }
+    if (!slot) slot = oldest; /* file pleine : le plus ancien est perdu */
+    slot->used = true;
+    arp_ip_copy(slot->next_hop, next_hop);
+    arp_ip_copy(slot->dest_ip, dest_ip);
+    slot->protocol = protocol;
+    slot->length = (uint16_t)payload_len;
+    slot->queued_at = now;
+    slot->netif = netif;
+    memcpy(slot->data, payload, (size_t)payload_len);
+    spinlock_irqrestore(&arp_pending_lock, flags);
+    arp_send_request(netif, next_hop);
+}
+
+/* Envoie, dans l'ordre d'arrivée, les paquets qui attendaient cette adresse. */
+static void arp_flush_pending(const uint8_t* ip, uint8_t* mac)
+{
+    for (;;) {
+        static uint8_t packet[ARP_PENDING_BYTES];
+        uint8_t dest_ip[4];
+        uint8_t protocol = 0;
+        int length = 0;
+        NetInterface* netif = NULL;
+        uint64_t flags = spinlock_irqsave(&arp_pending_lock);
+        arp_pending_t* next = NULL;
+        for (int i = 0; i < ARP_PENDING_MAX; i++) {
+            arp_pending_t* p = &arp_pending[i];
+            if (p->used && arp_ip_equals(p->next_hop, ip) &&
+                (!next || p->queued_at < next->queued_at))
+                next = p;
+        }
+        if (next) {
+            next->used = false;
+            arp_ip_copy(dest_ip, next->dest_ip);
+            protocol = next->protocol;
+            length = next->length;
+            netif = next->netif;
+            memcpy(packet, next->data, (size_t)length);
+        }
+        if (!next) {
+            spinlock_irqrestore(&arp_pending_lock, flags);
+            return;
+        }
+        /* Envoi sous le verrou : le tampon statique n'est pas partagé. */
+        ipv4_send_packet(netif, mac, dest_ip, protocol, packet, length);
+        spinlock_irqrestore(&arp_pending_lock, flags);
+    }
 }
 
 /**
@@ -338,6 +430,7 @@ void arp_handle_packet(NetInterface* netif, ethernet_header_t* eth, uint8_t* pac
             
             /* Ajouter l'émetteur au cache ARP (on apprend de chaque request) */
             arp_cache_add(arp->src_ip, arp->src_mac);
+            arp_flush_pending(arp->src_ip, arp->src_mac);
             
             /* Vérifier si c'est pour nous */
             if (arp_ip_equals(arp->dest_ip, my_ip)) {
@@ -354,6 +447,7 @@ void arp_handle_packet(NetInterface* netif, ethernet_header_t* eth, uint8_t* pac
             
             /* Ajouter au cache ARP */
             arp_cache_add(arp->src_ip, arp->src_mac);
+            arp_flush_pending(arp->src_ip, arp->src_mac);
             break;
             
         default:

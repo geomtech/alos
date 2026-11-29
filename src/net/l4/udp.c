@@ -98,14 +98,9 @@ void udp_send_packet(uint8_t* dest_ip, uint16_t src_port, uint16_t dest_port,
     
     /* Résoudre la MAC via ARP cache */
     if (!arp_cache_lookup(next_hop, dest_mac)) {
-        /* MAC pas dans le cache, envoyer une requête ARP */
-        KLOG_WARN("UDP", "MAC unknown, sending ARP request...");
-        
-        arp_send_request(netif, next_hop);
-        
-        /* Pour l'instant, on abandonne - dans un vrai OS, on mettrait
-         * le paquet en queue et on réessaierait après la réponse ARP */
-        KLOG_ERROR("UDP", "Packet dropped (ARP pending)");
+        /* MAC inconnue : le paquet part à la réponse ARP. */
+        arp_queue_packet(netif, next_hop, dest_ip, IP_PROTO_UDP, buffer,
+                         UDP_HEADER_SIZE + len);
         return;
     }
 
