@@ -1,5 +1,6 @@
 /* src/kernel/syscall.c - System Calls Implementation */
 #include "syscall.h"
+#include "kprof.h"
 #include "../arch/x86_64/idt.h"
 #include "../arch/x86_64/io.h"
 #include "../fs/file.h"
@@ -1761,6 +1762,23 @@ bool syscall_try_ap_fast(struct interrupt_frame *frame) {
     frame->rax = (uint64_t)((uint32_t)timer_get_uptime_ms() * 1000U);
     return true;
 
+  case SYS_GETENTROPY: {
+    int64_t res;
+    if (!entropy_try_ap((void *)frame->rdi, (size_t)frame->rsi, &res))
+      return false;
+    frame->rax = (uint64_t)res;
+    return true;
+  }
+
+  case SYS_NATIVE_POLL: {
+    int64_t res;
+    if (!native_poll_try_ap((void *)frame->rdi, frame->rsi, (int)frame->rdx,
+                            &res))
+      return false;
+    frame->rax = (uint64_t)res;
+    return true;
+  }
+
   case SYS_CLOCK_GETTIME: {
     uint64_t ms;
     if (frame->rdi == CLOCK_MONOTONIC || frame->rdi == CLOCK_BOOTTIME ||
@@ -1830,8 +1848,9 @@ bool syscall_try_ap_fast(struct interrupt_frame *frame) {
       return true;
     }
     if (!user_range_present(addr, sizeof(*addr), false)) return false;
-    int woke = futex_wake_private_ap(addr, count);
-    if (woke > 0) smp_kick_bsp();
+    bool need_bsp = false;
+    int woke = futex_wake_private_ap_ex(addr, count, &need_bsp);
+    if (need_bsp) smp_kick_bsp();
     frame->rax = (uint64_t)(int64_t)woke;
     return true;
   }
@@ -1896,7 +1915,23 @@ bool syscall_try_ap_fast(struct interrupt_frame *frame) {
  * Dispatcher principal
  * ======================================== */
 
+static void syscall_dispatch_one(syscall_regs_t *regs);
+
+/* Compte chaque appel (blocage compris) pour kprof. */
 void syscall_dispatcher(syscall_regs_t *regs) {
+  uint32_t slot = regs->rax < KPROF_SYSCALLS ? (uint32_t)regs->rax
+                                             : KPROF_SYSCALLS - 1;
+  thread_t *t = thread_current();
+  uint64_t switches = t ? t->context_switches : 0;
+  uint64_t start = kprof_rdtsc();
+  syscall_dispatch_one(regs);
+  kprof_syscall(slot, kprof_rdtsc() - start);
+  /* Repris après un sommeil : smp_bsp_syscall_exit peut le confier à un AP
+   * inactif, comme Linux choisit un CPU libre au réveil (select_idle_sibling). */
+  if (t && t->context_switches != switches) t->sys_slept = 1;
+}
+
+static void syscall_dispatch_one(syscall_regs_t *regs) {
   uint32_t syscall_num = regs->rax;
   int64_t result = -1;
   thread_t *caller = thread_current();
@@ -2242,12 +2277,16 @@ void syscall_dispatcher(syscall_regs_t *regs) {
                       (int)regs->rdx, (int)regs->r10, (int)regs->r8,
                       (int64_t)regs->r9);
     preempt_enable();
+    if ((int64_t)result < 0)
+      vm_log_failure("mmap", (int64_t)result, regs->rdi, regs->rsi,
+                     (regs->rdx << 32) | (uint32_t)regs->r10);
     break;
 
   case SYS_MUNMAP:
     preempt_disable();
     result = vm_munmap(process_current(), regs->rdi, regs->rsi);
     preempt_enable();
+    vm_log_failure("munmap", (int64_t)result, regs->rdi, regs->rsi, 0);
     break;
 
   case SYS_MPROTECT:
@@ -2255,6 +2294,7 @@ void syscall_dispatcher(syscall_regs_t *regs) {
     result = vm_mprotect(process_current(), regs->rdi, regs->rsi,
                           (int)regs->rdx);
     preempt_enable();
+    vm_log_failure("mprotect", (int64_t)result, regs->rdi, regs->rsi, regs->rdx);
     break;
 
   case SYS_MADVISE:
@@ -2262,6 +2302,7 @@ void syscall_dispatcher(syscall_regs_t *regs) {
     result = vm_madvise(process_current(), regs->rdi, regs->rsi,
                         (int)regs->rdx);
     preempt_enable();
+    vm_log_failure("madvise", (int64_t)result, regs->rdi, regs->rsi, regs->rdx);
     break;
 
   /* Socket syscalls */
@@ -2632,7 +2673,7 @@ static int sys_spawn_wait(const char *path, int argc, char **argv) {
   KLOG_INFO("SYSCALL", "sys_spawn_wait called");
   KLOG_INFO("SYSCALL", path);
 
-  process_t *child = process_spawn(path, argc, argv);
+  process_t *child = process_spawn_joined(path, argc, argv);
   if (child == NULL) {
     KLOG_ERROR("SYSCALL", "sys_spawn_wait: failed to spawn process");
     return -1;

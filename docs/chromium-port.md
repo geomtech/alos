@@ -155,8 +155,10 @@ ABI `main` sans tirer un CRT ou des headers de l'hote.
   echeances absolues realtime/monotonic, once, keys et destructeurs.
   Join conserve un resultat kernel independant du thread libere par le reaper.
   Detach reclaim la stack gardee et le descripteur ; TLS/errno sont nettoyes.
-- Heap verrouille par futex, alignement malloc 16 octets, allocations alignees
-  et controles d'overflow. Init/fini arrays, cxa_atexit/cxa_thread_atexit et
+- Heap a classes de tailles (96 classes jusqu'a 256 KiB, listes LIFO O(1),
+  arenes mmap de 4 MiB, mmap dedie au-dela), verrou futex a trois etats
+  (`futex_wake` seulement en cas de contention), alignement malloc 16 octets,
+  allocations alignees et controles d'overflow ; teste par `malloc-test`. Init/fini arrays, cxa_atexit/cxa_thread_atexit et
   destructeurs des keys pthread sont reels.
 - Errno POSIX est utilise par les nouvelles APIs. Les anciennes wrappers
   ne sont pas toutes homogenisees. Pas encore de pthread cancellation,
@@ -2334,6 +2336,54 @@ try {
   ldexp ERANGE) : corriges et revalides dans la suite `-Runtime -Fleet`.
 - Options socket (TOS, multicast...) : constantes presentes, `setsockopt` -> ENOPROTOOPT ;
   `connect()` non bloquant bloque ~ le temps de l'ARP (borne ~1 s) ; `getpeereid` -> ENOTSUP.
+
+### Reactivite SMP et allocateur (2026-11-28)
+
+Sous WHPX (4 vCPU), jw.org passe de 187,6 s a 129,3 s jusqu'au premier
+affichage apres les changements de `docs/SMP.md` (futex parques sur les AP,
+migration vers les AP inactifs, ATA sur IRQ). L'echantillonnage `kprof` du
+RIP montre ensuite qu'environ 70 % du CPU utilisateur de content_shell etait
+dans l'ancien `malloc` libc (`use_partition_alloc_as_malloc=false`). Le
+nouvel allocateur ne profite a Chromium qu'apres un relink de content_shell
+avec la nouvelle `libc.a` (`test-vm.ps1` pour la libc, puis
+`build-chromium.ps1`).
+
+### Chargement de jw.org : mesures et outils (2026-11-29)
+
+Sous WHPX (4 vCPU), jw.org atteint le premier rendu en 2,07 s et onload en
+2,62 s (mediane de 5 runs, commit `84a4af5`). Reference : Edge en navigation
+privee apres `ipconfig /flushdns`, cache desactive, environ 0,7 s.
+
+- Le journal reseau de Chromium fonctionne :
+  `--log-net-log=/netlog.json`. content_shell ne se termine pas a la
+  fermeture de la fenetre : forcer l'ecriture disque (par exemple avec
+  `msync-test`) avant d'extraire le fichier.
+- Le tracage Perfetto (`--trace-startup`, `--trace-config-file`) n'ecrit
+  rien : `--trace-to-console` affiche « Tracing not initialized ».
+- Sans reseau, `about:blank`, une page `data:` et un fichier local font leur
+  premier rendu en 0,45 a 0,55 s, dont environ 0,41 s avant le commit, meme
+  pour `about:blank`.
+- La pile reseau a perdu deux defauts visibles dans ces journaux : la
+  premiere requete DNS etait jetee faute d'entree ARP (280 ms, corrige par
+  une file d'attente ARP), et la fenetre de reception TCP etait de 32 Kio
+  (256 Kio avec window scale ; slirp ne negocie pas l'option, donc 64 Kio
+  sous QEMU user-net).
+
+### about:blank : ou partent les 0,41 s avant le commit (2026-12-02)
+
+`test-vm.ps1 -ContentShellUrl about:blank` est accepte. Six runs WHPX,
+`-Cpu max`, kprof (guide, navigation start -> commit) : 4 vCPU 410 / 419 /
+425 ms, 1 vCPU 492 / 523 ms ; le nombre de CPU change peu le plancher.
+Fenetre kprof de 500 ms couvrant l'essentiel de l'intervalle (4 vCPU) : le
+BSP execute 286 ticks Ring 3, 88 noyau, 9 idle ; les AP sont inactifs (AP1
+12 ticks occupes sur 581). Ces ~290 ms sont donc du calcul sur un seul thread
+(le profil RIP est plat : initialisation ICU `XLikelySubtagsData::load`,
+`IsolateGroup`, singletons Blink, `PartitionBucket::SlowPathAlloc`), pas
+une attente ni un defaut du planificateur. Les fautes de page de la fenetre
+(~1700 anonymes, ~330 readaround) restent inferieures a 90 ms de noyau.
+Pas de correctif noyau identifie : le gain passe par moins de travail
+d'initialisation dans content_shell ou par l'execution de ce thread sur les
+AP en parallele de l'I/O, pas par un chemin noyau lent.
 
 ### Prochaines etapes, dans l'ordre
 

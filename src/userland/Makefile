@@ -51,7 +51,7 @@ DESKTOP_OBJ = desktop/main.o desktop/render.o desktop/font.o desktop/wm.o deskto
 DESKTOP_FONT_TEST_OBJ = desktop/font-test.o desktop/font.o gui/fonts/roboto.o \
                         gui/freetype_wrapper.o gui/render.o $(FREETYPE_SRC:.c=.o)
 
-all: libc_build $(LIBM) libm_build threads-test crash-test fork-test exec-test mmap-test gpu-test desktop-gpu-test net-info-test simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test rusage-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test crt-cxx-test tls-cxx-test desktop_app gui-demo sh ls cat mkdir touch rm rmdir meminfo $(CMD_BINS)
+all: libc_build $(LIBM) libm_build threads-test crash-test fork-test exec-test mmap-test gpu-test desktop-gpu-test net-info-test simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test malloc-test string-test tcp-rx-bench wake-bench rusage-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test crt-cxx-test tls-cxx-test desktop_app gui-demo sh ls cat mkdir touch rm rmdir meminfo $(CMD_BINS)
 
 # Force libc build
 all: env-test uname-test
@@ -142,7 +142,7 @@ desktop-gpu-test: libc_build $(LIBM) desktop-gpu-test.o
 net-info-test: libc_build $(LIBM) net-info-test.o
 	$(LD) -T linker.ld -o net-info-test $(CRT0) net-info-test.o $(RUNTIME_LIBS)
 
-simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test rusage-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
+simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test malloc-test string-test tcp-rx-bench wake-bench rusage-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
 	$(LD) -T linker.ld -o $@ $(CRT0) $< $(RUNTIME_LIBS)
 
 crt-cxx-test tls-cxx-test: %: %.o $(CRT0) $(LIBC) $(LIBM)

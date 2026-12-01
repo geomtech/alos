@@ -1,5 +1,7 @@
 /* src/kernel/thread.c - Thread Management Implementation */
 #include "thread.h"
+#include "kprof.h"
+#include "futex.h"
 #include "display.h"
 #include "../arch/x86_64/gdt.h"
 #include "../arch/x86_64/idt.h"
@@ -98,8 +100,13 @@ static void scheduler_unlink_nolock(thread_t *thread) {
   thread->on_runqueue = 0;
 }
 
+/* Incrémenté à chaque thread rendu prêt et exécutable sur le BSP : la boucle
+ * idle du BSP le surveille pendant son attente active. */
+static volatile uint64_t g_bsp_ready_seq;
+
 static void scheduler_link_nolock(thread_t *thread, bool front) {
   run_queue_t *queue = scheduler_run_queue(thread->priority);
+  if (thread->cpu_affinity & 1u) g_bsp_ready_seq++;
   if (front) {
     thread->sched_prev = NULL;
     thread->sched_next = queue->head;
@@ -858,6 +865,9 @@ bool thread_kill(thread_t *thread, int status) {
 
   thread->should_terminate = 1;
   thread->exit_status = status;
+  /* Attente futex garée : la reprise passe par ap_resume, qui renvoie au BSP
+   * le thread à terminer. */
+  futex_park_cancel(thread);
   timeout_remove(thread);
   if (thread->waiting_queue) wait_queue_remove(thread->waiting_queue, thread);
   if (thread->state == THREAD_STATE_SLEEPING) {
@@ -887,6 +897,10 @@ thread_t *thread_current(void) {
   if (cpu->cpu_id != 0) return cpu->current;
   return cpu->current ? cpu->current : g_current_thread;
 }
+
+bool scheduler_is_active(void) { return g_scheduler_active; }
+
+bool thread_is_idle(thread_t *thread) { return thread && thread == g_idle_thread; }
 
 uint32_t thread_get_tid(void) {
   thread_t *t = thread_current();
@@ -1084,8 +1098,21 @@ static void idle_thread_func(void *arg) {
   (void)arg;
   KLOG_INFO("IDLE", "Idle thread started, enabling interrupts");
   for (;;) {
+    /* Attente active avant HLT, comme cpuidle-haltpoll sous Linux : dans une
+     * VM, réveiller un vCPU arrêté par une IPI coûte une sortie vers
+     * l'hyperviseur et un réordonnancement de l'hôte, alors qu'un vCPU qui
+     * tourne prend l'interruption tout de suite. Les AP confient sans cesse
+     * des appels au BSP : la plupart arrivent pendant cette fenêtre. */
+    uint64_t seq = g_bsp_ready_seq;
+    uint64_t start = kprof_rdtsc();
+    bool woken = false;
+    __asm__ volatile("sti" ::: "memory");
+    while (kprof_rdtsc() - start < g_idle_poll_cycles) {
+      if (g_bsp_ready_seq != seq) { woken = true; break; }
+      __asm__ volatile("pause");
+    }
     /* Enable interrupts and halt until next IRQ */
-    __asm__ volatile("sti; hlt");
+    if (!woken) __asm__ volatile("sti; hlt");
 
     /* After waking from hlt (IRQ occurred), check if another thread is ready.
      * This is necessary because the IRQ handler (e.g., keyboard) may have
@@ -1228,6 +1255,7 @@ void scheduler_tick(void) {
 
   /* Check blocked threads with expired timeouts */
   check_thread_timeouts();
+  futex_park_expire(now);
 
   /* Décrémenter le time slice */
   if (g_current_thread != g_idle_thread) {
@@ -1279,18 +1307,36 @@ void scheduler_tick(void) {
  * Le BSP ignore les threads Ring 3 publiés dont l'affinité exclut le CPU 0 ;
  * un thread non publié nécessite toujours le noyau, donc le BSP. */
 static thread_t *scheduler_pick_next_nolock(void) {
-  /* Parcourir les priorités de la plus haute à la plus basse */
+  /* Parcourir les priorités de la plus haute à la plus basse. À priorité
+   * égale, le travail que seul le BSP peut faire (transferts d'AP, reprises
+   * au milieu d'un appel noyau) passe avant une trame Ring 3 qu'un AP peut
+   * aussi exécuter : un appel système transféré n'attend plus derrière les
+   * threads utilisateur de la file. */
   for (int pri = THREAD_PRIORITY_COUNT - 1; pri >= THREAD_PRIORITY_IDLE;
        pri--) {
+    thread_t *user = NULL;
     for (thread_t *thread = g_run_queues[pri].head; thread;
          thread = thread->sched_next) {
-      if (thread->smp_user_ready && !(thread->cpu_affinity & 1u)) continue;
-
-      scheduler_unlink_nolock(thread);
-      thread->smp_user_ready = 0;
-      thread->last_cpu = 0;
-
-      return thread;
+      if (thread->smp_user_ready) {
+        /* Un AP inactif la prendra (réveillé ici, son timer peut être
+         * arrêté) : garder le BSP pour le noyau. L'AP prend le verrou de la
+         * file après notre retour ; le BSP ne l'attend jamais. */
+        if (!user && (thread->cpu_affinity & 1u)) {
+          if (smp_idle_ap_for(thread->cpu_affinity))
+            smp_kick_idle_ap(thread->cpu_affinity);
+          else
+            user = thread;
+        }
+        continue;
+      }
+      user = thread;
+      break;
+    }
+    if (user) {
+      scheduler_unlink_nolock(user);
+      user->smp_user_ready = 0;
+      user->last_cpu = 0;
+      return user;
     }
   }
 
@@ -1417,10 +1463,15 @@ uint64_t scheduler_preempt(interrupt_frame_t *frame) {
 
 uint64_t scheduler_preempt_force(interrupt_frame_t *frame) {
   thread_t *current = g_current_thread;
-  if (!g_scheduler_active || !current ||
-      __atomic_load_n(&smp_this_cpu()->preempt_count, __ATOMIC_RELAXED) > 0)
+  if (!g_scheduler_active || !current) return 0;
+  if (__atomic_load_n(&smp_this_cpu()->preempt_count, __ATOMIC_RELAXED) > 0) {
+    kprof_event(KPROF_EV_RESCHED_PREEMPT);
     return 0;
-  if ((frame->cs & 3) != 3 && current != g_idle_thread) return 0;
+  }
+  if ((frame->cs & 3) != 3 && current != g_idle_thread) {
+    kprof_event(KPROF_EV_RESCHED_KERNEL);
+    return 0;
+  }
   uint32_t saved = current->time_slice_remaining;
   current->time_slice_remaining = 0;
   uint64_t rsp = scheduler_preempt(frame);
@@ -1565,6 +1616,34 @@ void scheduler_enqueue_user(thread_t *thread) {
   scheduler_enqueue_nolock(thread);
   spinlock_irqrestore(&g_scheduler_lock, flags);
   smp_kick_idle_ap(affinity);
+}
+
+/* Change la priorité effective sans toucher base_priority (héritage de
+ * priorité des mutex) : un thread chaîné change de file sous le verrou. */
+void scheduler_change_priority(thread_t *thread, thread_priority_t priority) {
+  if (!thread || priority >= THREAD_PRIORITY_COUNT) return;
+  uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
+  if (thread->priority != priority) {
+    bool linked = thread->on_runqueue;
+    if (linked) scheduler_unlink_nolock(thread);
+    thread->priority = priority;
+    if (linked) scheduler_link_nolock(thread, false);
+  }
+  spinlock_irqrestore(&g_scheduler_lock, flags);
+}
+
+void scheduler_wake_user_frame(thread_t *thread) {
+  uint64_t flags = spinlock_irqsave(&g_scheduler_lock);
+  uint32_t affinity = thread->cpu_affinity;
+  bool queued = false;
+  if (thread->state != THREAD_STATE_RUNNING) {
+    scheduler_enqueue_nolock(thread);
+    thread->smp_user_ready = 1;
+    thread->wait_start_tick = timer_get_ticks();
+    queued = true;
+  }
+  spinlock_irqrestore(&g_scheduler_lock, flags);
+  if (queued) smp_kick_idle_ap(affinity);
 }
 
 void scheduler_dequeue(thread_t *thread) {
@@ -1810,10 +1889,6 @@ static void reaper_thread_func(void *arg) {
 
         proc_log_last_thread_exited(proc->pid);
 
-        /* Marquer le processus comme zombie AVANT de réveiller les threads en
-         * attente (process_join/waitpid), pour qu'ils voient un état cohérent
-         * dès leur réveil. */
-        proc->state = PROCESS_STATE_ZOMBIE;
         display_release_if_owner(proc->pid);
 
         /* Chaque processus possède sa table, mais les descriptions ouvertes
@@ -1844,6 +1919,12 @@ static void reaper_thread_func(void *arg) {
           proc->stack_base = NULL;
         }
 
+        /* ZOMBIE seulement une fois le nettoyage fini, juste avant de réveiller
+         * process_join/waitpid. Plus tôt, le nettoyage (fermeture de
+         * fichiers, E/S disque) pouvait dormir : waitpid voyait alors un
+         * zombie sans thread, libérait le processus, et ce reaper continuait
+         * sur la mémoire libérée (#GP dans smp_dir_in_use_remote). */
+        proc->state = PROCESS_STATE_ZOMBIE;
         proc_log_waking_parent(proc->pid);
         if (process_complete_exit(proc)) {
           orphan_process = proc;

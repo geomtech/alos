@@ -20,6 +20,7 @@
 #include "../fs/vfs.h"
 #include "../fs/page_cache.h"
 #include "../arch/x86_64/cpu.h"
+#include "../kernel/kprof.h"
 
 typedef struct vm_area {
   uint64_t start;
@@ -486,6 +487,33 @@ static bool has_external_mapping(process_t *process, uint64_t start,
   return cursor < end && vmm_first_occupied_end(dir, cursor, end) != 0;
 }
 
+/* Journal des échecs mmap/munmap/mprotect/madvise (64 premiers) : un
+ * allocateur comme PartitionAlloc transforme un refus en arrêt « out of
+ * memory » sans dire quel appel a échoué. */
+void vm_log_failure(const char *op, int64_t error, uint64_t address,
+                    uint64_t length, uint64_t arg) {
+  static uint32_t logged;
+  if (error >= 0 || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 64)
+    return;
+  char line[160];
+  char *p = line;
+  const char *digits = "0123456789abcdef";
+  for (const char *q = op; *q; q++) *p++ = *q;
+  const char *labels[4] = {" err=-", " addr=0x", " len=0x", " arg=0x"};
+  uint64_t values[4] = {(uint64_t)-error, address, length, arg};
+  for (int i = 0; i < 4; i++) {
+    for (const char *q = labels[i]; *q; q++) *p++ = *q;
+    char tmp[20];
+    int n = 0;
+    uint64_t v = values[i];
+    uint64_t base = i == 0 ? 10 : 16;
+    do { tmp[n++] = digits[v % base]; v /= base; } while (v);
+    while (n) *p++ = tmp[--n];
+  }
+  *p = 0;
+  KLOG_WARN("VM", line);
+}
+
 int64_t vm_mmap(process_t *process, uint64_t address, uint64_t length,
                  int prot, int flags, int fd, int64_t offset) {
   if (!process || !process->pml4) return -EINVAL;
@@ -700,8 +728,7 @@ bool vm_try_ap_mprotect(process_t *process, uint64_t address, uint64_t length,
     return false;
   int error = protection_valid(prot, true);
   if (error) {
-    *out_result = error;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   if (!spinlock_trylock(&process->vm_lock)) return false;
   page_directory_t *dir = (page_directory_t *)process->pml4;
@@ -720,8 +747,11 @@ bool vm_try_ap_mprotect(process_t *process, uint64_t address, uint64_t length,
     spinlock_unlock(&process->vm_lock);
     return false;
   }
-  *out_result = protect_mmap_locked(process, dir, address, end, prot, false);
+  int result = protect_mmap_locked(process, dir, address, end, prot, false);
   spinlock_unlock(&process->vm_lock);
+  /* Échec : le BSP refait l'appel (sans effet partiel ici) et le journalise. */
+  if (result < 0) return false;
+  *out_result = result;
   return true;
 }
 
@@ -766,19 +796,16 @@ bool vm_try_ap_mmap_anon(process_t *process, uint64_t address, uint64_t length,
   int supported = MAP_PRIVATE | MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED |
                   MAP_FIXED_NOREPLACE | MAP_NORESERVE | MAP_JIT;
   if (flags & ~supported) {
-    *out_result = -ENOTSUP;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   bool jit = (flags & MAP_JIT) != 0;
   int error = protection_valid(prot, jit);
   if (error) {
-    *out_result = error;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   if ((flags & (MAP_PRIVATE | MAP_SHARED)) != MAP_PRIVATE ||
       !length || length > USER_MMAP_END - USER_MMAP_BASE) {
-    *out_result = -EINVAL;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   uint64_t size = PAGE_ALIGN_UP(length);
   if (jit && size > ALOS_JIT_MAX_BYTES) return false; /* laisser le BSP logger */
@@ -810,8 +837,7 @@ bool vm_try_ap_mmap_anon(process_t *process, uint64_t address, uint64_t length,
   if (!mapped) {
     spinlock_unlock(&process->vm_lock);
     kfree(area);
-    *out_result = -ENOMEM;
-    return true;
+    return false; /* le BSP refait l'appel et journalise l'échec */
   }
   area->start = mapped;
   area->end = mapped + size;
@@ -833,11 +859,25 @@ bool vm_try_ap_anon_fault(process_t *process, uint64_t cr2,
   if ((error_code & 1) || (error_code & 8) || !(error_code & 4)) return false;
   if (!is_user_address(cr2)) return false;
 
-  if (!spinlock_trylock(&process->vm_lock)) return false;
+  /* vm_lock n'est tenu que brièvement (les lectures disque se font hors
+   * verrou) : patienter un peu coûte moins qu'un transfert vers le BSP. */
+  bool locked = false;
+  for (int spin = 0; spin < 4096; spin++) {
+    if (spinlock_trylock(&process->vm_lock)) { locked = true; break; }
+    __asm__ volatile("pause");
+  }
+  if (!locked) return false;
 
   vm_area_t *area = find_area(process, cr2);
-  if (!area || area->file || area->shared || area->cache ||
-      !(area->flags & MAP_ANONYMOUS) || !(area->flags & MAP_PRIVATE) ||
+  /* Vue MAP_SHARED d'un objet shm (PartitionAlloc, mémoire partagée de
+   * Chromium) : les pages existent déjà, la région retient l'objet et
+   * vm_lock empêche son démontage ; il suffit d'installer la PTE. */
+  bool shm_view = area && area->shared && !area->file && !area->cache &&
+                  (area->flags & MAP_SHARED);
+  if (!area || (!shm_view &&
+                (area->file || area->shared || area->cache ||
+                 !(area->flags & MAP_ANONYMOUS) ||
+                 !(area->flags & MAP_PRIVATE))) ||
       area->prot == PROT_NONE ||
       ((error_code & 2) && !(area->prot & PROT_WRITE)) ||
       ((error_code & 16) && !(area->prot & PROT_EXEC))) {
@@ -851,6 +891,20 @@ bool vm_try_ap_anon_fault(process_t *process, uint64_t cr2,
     /* Déjà mappée par un autre CPU : invalider le TLB local et reprendre. */
     invlpg(page);
     spinlock_unlock(&process->vm_lock);
+    return true;
+  }
+
+  if (shm_view) {
+    uint64_t phys = shm_page_physical(
+        area->shared, (area->offset + page - area->start) / PAGE_SIZE);
+    if (!phys ||
+        vmm_map_page_in_dir(dir, phys, page, page_flags(area->prot)) != 0) {
+      spinlock_unlock(&process->vm_lock);
+      return false; /* le BSP décide (SIGBUS, ENOMEM...) */
+    }
+    process_note_resident_pages(process, 1);
+    spinlock_unlock(&process->vm_lock);
+    kprof_fault(KPROF_PF_AP_SHM);
     return true;
   }
 
@@ -869,6 +923,7 @@ bool vm_try_ap_anon_fault(process_t *process, uint64_t cr2,
   }
   process_note_resident_pages(process, 1);
   spinlock_unlock(&process->vm_lock);
+  kprof_fault(KPROF_PF_AP_ANON);
   return true;
 }
 
@@ -879,6 +934,7 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
   if (error_code & 1) {
     /* Seule faute de protection traitee : ecriture sur page copy-on-write. */
     if (!(error_code & 2)) return VM_FAULT_UNHANDLED;
+    kprof_fault(KPROF_PF_COW);
     preempt_disable();
     uint64_t vm_flags = spinlock_irqsave(&process->vm_lock);
     int error = vmm_cow_break((page_directory_t *)process->pml4, address);
@@ -899,11 +955,13 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
       ((error_code & 16) && !(area->prot & PROT_EXEC))) {
     spinlock_irqrestore(&process->vm_lock, vm_flags);
     preempt_enable();
+    kprof_fault(KPROF_PF_BAD);
     return VM_FAULT_UNHANDLED;
   }
   if (vmm_get_page_entry(dir, page) != 0) {
     /* Une autre unite a pu satisfaire la meme faute entre l'entree
      * exceptionnelle et la recherche de la region. */
+    kprof_fault(KPROF_PF_RACE);
     invlpg(page);
     spinlock_irqrestore(&process->vm_lock, vm_flags);
     preempt_enable();
@@ -921,12 +979,36 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
   bool zero_fill_tail = area->zero_fill_tail;
   open_file_description_t *file = area->file;
   uint64_t image_read_size = 0;
-  if (zero_fill_tail && file) {
-    /* Progresser jusqu'à la fin du lot précédent indique une lecture
-     * séquentielle. Un lot de 32 pages couvre la rafale DMA ATA de 128 Kio. */
-    image_read_size = (page == area->image_read_ahead_end ? 32 : 8) * PAGE_SIZE;
-    if (image_read_size > area_end - page) image_read_size = area_end - page;
-    area->image_read_ahead_end = page + image_read_size;
+  uint64_t read_base = page;
+  /* Fichier privé (icudtl.dat, .pak, polices de Chromium) : même lecture
+   * groupée, tant qu'aucune vue MAP_SHARED n'a de pages plus récentes que le
+   * disque et seulement jusqu'à la fin du fichier (au-delà : SIGBUS). */
+  bool private_file = file && !zero_fill_tail && !area->shared &&
+                      !area->cache && (area_flags & MAP_PRIVATE) &&
+                      !page_cache_exists(file->vfs_node);
+  if (private_file) {
+    uint64_t file_size = ((vfs_node_t *)file->vfs_node)->size;
+    if (area_offset + page - area_start >= file_size) {
+      private_file = false; /* faute au-delà de l'EOF : chemin page par page */
+    } else {
+      file_backing_end = file_size;
+      uint64_t eof_end = area_start + PAGE_ALIGN_UP(file_size) - area_offset;
+      if (eof_end < area_end) area_end = eof_end;
+    }
+  }
+  if ((zero_fill_tail || private_file) && file) {
+    /* Lecture autour de la faute (read-around de Linux, filemap_fault) :
+     * fenêtre de 128 Kio alignée contenant la page, soit une rafale DMA ATA.
+     * Le code d'un gros binaire (content_shell) est touché par sauts : lire
+     * seulement vers l'avant laissait une faute, donc un aller-retour disque
+     * servi par le BSP, toutes les 8 pages. */
+    const uint64_t window = 32 * PAGE_SIZE;
+    read_base = page & ~(window - 1);
+    if (read_base < area_start) read_base = area_start;
+    image_read_size = window - (read_base & (window - 1));
+    if (image_read_size > area_end - read_base)
+      image_read_size = area_end - read_base;
+    area->image_read_ahead_end = read_base + image_read_size;
   }
   shm_object_t *shared = area->shared;
   page_cache_t *cache = area->cache;
@@ -936,15 +1018,21 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
   spinlock_irqrestore(&process->vm_lock, vm_flags);
 
   void *allocation = NULL;
+  kprof_fault(image_read_size ? KPROF_PF_READAROUND
+              : cache ? KPROF_PF_CACHE
+              : shared ? ((area_flags & MAP_SHARED) ? KPROF_PF_SHM
+                                                    : KPROF_PF_SHM_PRIVATE)
+              : file ? KPROF_PF_FILE : KPROF_PF_ANON);
   if (image_read_size) {
     uint64_t read_size = image_read_size;
     uint8_t *buffer = kmalloc(read_size);
     if (!buffer && read_size > PAGE_SIZE) {
       read_size = PAGE_SIZE;
+      read_base = page;
       buffer = kmalloc(read_size);
     }
     if (!buffer) goto failure;
-    uint64_t backing_offset = area_offset + page - area_start;
+    uint64_t backing_offset = area_offset + read_base - area_start;
     uint64_t backing_bytes = 0;
     if (backing_offset < file_backing_end)
       backing_bytes = file_backing_end - backing_offset;
@@ -955,12 +1043,15 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
       if (read != (int)backing_bytes && read_size > PAGE_SIZE) {
         /* Une erreur dans le préchargement laisse une chance à la page demandée. */
         read_size = PAGE_SIZE;
+        read_base = page;
+        backing_offset = area_offset + page - area_start;
+        backing_bytes = backing_offset < file_backing_end
+                            ? file_backing_end - backing_offset : 0;
         if (backing_bytes > PAGE_SIZE) backing_bytes = PAGE_SIZE;
-        if (read < (int)backing_bytes)
-          read = vfs_read(file->vfs_node, (uint32_t)backing_offset,
-                          (uint32_t)backing_bytes, buffer);
-        else
-          read = (int)backing_bytes;
+        read = backing_bytes
+                   ? vfs_read(file->vfs_node, (uint32_t)backing_offset,
+                              (uint32_t)backing_bytes, buffer)
+                   : 0;
       }
       if (read != (int)backing_bytes) {
         kfree(buffer);
@@ -970,14 +1061,14 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
     memset(buffer + backing_bytes, 0, read_size - backing_bytes);
     uint64_t mapped = 0;
     for (uint64_t offset = 0; offset < read_size; offset += PAGE_SIZE) {
-      uint64_t target = page + offset;
+      uint64_t target = read_base + offset;
       void *page_alloc = pmm_alloc_block();
       if (!page_alloc) {
         if (target == page) {
           kfree(buffer);
           goto failure;
         }
-        break;
+        continue; /* la page fautive peut encore suivre dans la fenêtre */
       }
       memcpy(page_alloc, buffer + offset, PAGE_SIZE);
       uint64_t phys = pmm_virt_to_phys(page_alloc);
@@ -996,7 +1087,7 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
           kfree(buffer);
           goto failure;
         }
-        break;
+        continue;
       }
       process_note_resident_pages(process, 1);
       spinlock_irqrestore(&process->vm_lock, vm_flags);

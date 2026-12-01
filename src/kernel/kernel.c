@@ -33,6 +33,7 @@
 #include "fb_console.h"
 #include "keymap.h"
 #include "klog.h"
+#include "kprof.h"
 #include "mmio/mmio.h"
 #include "mouse.h"
 #include "process.h"
@@ -505,6 +506,7 @@ void kmain(void) {
   timer_enable_scheduling();
   KLOG_INFO("KERNEL", "Preemption enabled");
   smp_start_scheduling();
+  kprof_init();
 
   /* ============================================ */
   /* Shell : essayer /bin/sh (userland) en priorité */

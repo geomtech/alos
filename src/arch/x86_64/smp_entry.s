@@ -12,6 +12,7 @@ section .text
 extern smp_ap_trap
 extern smp_bsp_dispatch
 extern smp_bsp_resched
+extern g_idle_poll_cycles
 extern scheduler_finish_switch
 extern smp_ap_sched_stack_tops
 
@@ -121,9 +122,25 @@ smp_ap_syscall_entry:
     jmp smp_ap_common
 
 ; Boucle idle des AP (Ring 0, IF=1) : toute interruption entre dans le stub.
+; Boucle idle d'un AP : attente active de g_idle_poll_cycles (200 us) avant
+; HLT, comme cpuidle-haltpoll sous Linux. L'IPI de reschedule qui confie un
+; thread à cet AP arrive alors sur un vCPU qui tourne, sans réveil coûteux
+; par l'hyperviseur. Le gestionnaire d'interruption quitte cette boucle.
 global smp_ap_idle_loop
 smp_ap_idle_loop:
     sti
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov rcx, rax
+    add rcx, [rel g_idle_poll_cycles]
+.poll:
+    pause
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    cmp rax, rcx
+    jb .poll
 .idle:
     hlt
     jmp .idle

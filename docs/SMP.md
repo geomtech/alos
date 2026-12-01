@@ -290,10 +290,88 @@ du BSP (un thread épinglé sur un AP continuait sur le BSP) ; corrigé par
 détachés : leur compteur précède la sortie noyau, et sous WHPX -Smp 2 le
 délai fixe de 20 ms avait échoué une fois (pile de 4 Mio pas encore libérée).
 
+## Profilage (`kprof`)
+
+`src/kernel/kprof.c` compte en permanence, par appel système et par
+exception : exécutions dans `syscall_dispatcher` et cycles passés (blocage
+compris), transferts AP -> BSP et cycles d'attente entre `ap_handoff` et
+`smp_bsp_dispatch`. Les ticks du BSP sont classés idle / Ring 3 / noyau,
+comme les colonnes de `/proc/stat`. Avec `cmdline: kprof` dans
+`limine.conf`, un thread noyau journalise toutes les 5 s (`[KPROF]`) le
+bilan de la période et les douze entrées les plus coûteuses
+(`sys <numéro ALOS>` ou `exc <vecteur>`). Sans l'option, le coût se limite à
+deux `rdtsc` et quelques additions atomiques par entrée.
+
+La période du rapport est de 5 s ; les mots `kprof500` et `kprof100` de la
+cmdline la ramènent à 500 ms ou 100 ms. À 100 ms le journal série (WHPX)
+occupe la majeure partie du BSP et fausse la mesure : préférer 500 ms.
+
+Le même rapport échantillonne le RIP Ring 3 à chaque tick (BSP en Ring 3 et
+timer des AP), par paquets de 256 octets, comme un `perf top` minimal : les
+seize lignes `rip 0x…` les plus fréquentes se résolvent avec
+`addr2line -f -e <binaire>`. C'est ce qui a montré que l'ancien `malloc`
+de la libc (liste first-fit, fusion à chaque `free`, `futex_wake` à chaque
+déverrouillage) occupait environ 70 % du CPU utilisateur de content_shell.
+
+Deux lignes complètent le rapport : `pf` classe les fautes de page servies
+(`ap_anon`, `ap_shm`, `anon`, `readaround`, `file`, `cache`, `shm`, `cow`...),
+comme les compteurs de `/proc/vmstat` ; `ev` compte les IPI de reschedule du
+BSP (suivies d'un changement de thread ou ignorées) et classe l'attente des
+transferts (< 50 µs, < 500 µs, < 2 ms, au-delà). Le premier relevé de `ev`
+n'a pas encore d'histogramme (fréquence TSC mesurée au premier rapport).
+
+Outils de mesure en espace utilisateur : `wake-bench` (aller-retour condvar
+et pipe+poll entre deux threads, durée réelle de `nanosleep(1 ms)`) et
+`tcp-rx-bench <ip> <port> [octets]` (débit de réception TCP vers un serveur
+hôte qui renvoie le nombre d'octets demandé ; 10.0.2.2 sous QEMU user-net).
+
+## Chemins rendus aux AP (novembre 2026)
+
+- **Futex parqués sur l'AP** (`futex_park_ap`) : `FUTEX_WAIT` ne passe plus
+  par le BSP. L'AP relit la valeur sous `g_futex_lock`, publie le contexte
+  Ring 3 du thread puis le met dans la file du slot. `FUTEX_WAKE` (AP ou BSP)
+  remet la trame dans la file globale via `scheduler_wake_user_frame` et
+  réveille un AP inactif ; le BSP n'est sollicité que si un attendeur dort
+  sur une pile noyau. Les délais expirent dans `scheduler_tick`.
+- **Le BSP sert d'abord le travail qui lui est réservé** : à priorité égale,
+  un thread sans `smp_user_ready` passe avant une trame exécutable par un AP,
+  et une trame est laissée aux AP tant qu'un AP est inactif (réveil IPI).
+- **Migration après blocage** (`smp_bsp_syscall_exit`) : un thread qui a
+  dormi dans un appel servi par le BSP repart sur un AP inactif, comme
+  `select_idle_sibling` sous Linux.
+- **ATA sur IRQ 14** : le DMA dort sur une waitqueue (2 s au plus) au lieu
+  d'attendre en boucle avec les IRQ masquées ; repli sur le polling si l'IRQ
+  n'arrive jamais.
+- **Héritage de priorité** : `scheduler_change_priority` retire et réinsère
+  le thread ; modifier `priority` d'un thread chaîné corrompait la file.
+
+- **`getentropy`** (`entropy_try_ap`) : CRNG ChaCha20 par CPU, clé de base
+  semée par virtio-rng et renouvelée toutes les 300 s, clé du CPU effacée
+  après chaque appel (« fast key erasure » de `random.c`).
+- **Fautes de page** (`vm_try_ap_anon_fault`) : anonymes privées et vues
+  `MAP_SHARED` d'objets shm (les pages existent déjà, seule la PTE manque).
+  L'AP attend brièvement `vm_lock` (4096 `pause`) avant de transférer.
+- **`poll` non bloquant** (`native_poll_try_ap`) : une entrée prête ou un
+  délai nul est servi sur l'AP pour les tubes, sockets Unix, IPC, fichiers
+  et console en écriture, sous le verrou des tables de descripteurs. TCP,
+  UDP (net_lock est un mutex), epoll et toute vraie attente vont au BSP.
+- **Attente active avant HLT** (haltpoll) : un CPU inactif tourne 200 µs,
+  interruptions permises, avant `hlt`, comme `cpuidle-haltpoll` sous Linux
+  (`guest_halt_poll_ns`). Dans une VM, réveiller un vCPU arrêté coûte une
+  sortie vers l'hyperviseur. Sous WHPX, un aller-retour pipe+poll entre deux
+  threads passe de 240 à 90 µs (`wake-bench`).
+
+Mesures WHPX (PC d'Alexy, 4 vCPU, jw.org, navigation -> premier affichage) :
+187,6 s avant, 129,3 s après (-31 %) ; `onload` 435,5 s -> 395,4 s. Le BSP
+passe de 85 % en Ring 3 à 94 % inactif, AP1/AP2 de 16 %/1,7 % à 41 %/33 %.
+Les transferts restants sont dominés par `get_event`, les fautes `#PF` sur
+fichier, `native_poll`, `ipc_accept`/`ipc_recv`.
+
 ## Limites connues
 
-- Les E/S, les fautes sur fichiers et les appels bloquants restent sur le
-  BSP, qui reçoit également les IRQ des périphériques.
+- Les E/S, les fautes sur fichiers et les appels bloquants (sauf
+  `FUTEX_WAIT`) restent sur le BSP, qui reçoit également les IRQ des
+  périphériques.
 - Le BSP attend activement les acquittements TLB. PCID reste à implémenter.
 - 16 CPU au maximum ; CPU supposés homogènes (CPUID/XSAVE, MTRR laissés par
   le firmware).

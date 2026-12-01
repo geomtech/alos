@@ -40,6 +40,8 @@ void page_cache_truncate(page_cache_t *cache, uint32_t length);
 /* Copie length octets de la page index si elle est residente dans le cache du
  * fichier (donnees les plus recentes, y compris mmap non synchronise). Sans
  * reference ni blocage : utilisable dans le fault handler. */
+/* Vrai si le fichier a des pages en cache (une vue MAP_SHARED existe). */
+bool page_cache_exists(struct vfs_node *node);
 bool page_cache_copy_resident(struct vfs_node *node, uint64_t index,
                               void *destination, uint32_t length);
 

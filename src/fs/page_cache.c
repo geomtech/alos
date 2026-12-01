@@ -272,6 +272,14 @@ void page_cache_truncate(page_cache_t *cache, uint32_t length) {
   }
 }
 
+bool page_cache_exists(vfs_node_t *node) {
+  if (!node || node->type != VFS_FILE || !node->mount) return false;
+  preempt_disable();
+  bool exists = find_cache(node->mount, node->inode) != NULL;
+  preempt_enable();
+  return exists;
+}
+
 bool page_cache_copy_resident(vfs_node_t *node, uint64_t index,
                               void *destination, uint32_t length) {
   if (!node || node->type != VFS_FILE || !node->mount || !destination ||

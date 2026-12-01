@@ -73,8 +73,10 @@ static void mutex_apply_priority_inheritance(mutex_t *mutex, thread_t *waiter)
         if (owner->priority == owner->base_priority) {
             mutex->owner_original_priority = owner->base_priority;
         }
-        /* Boost owner priority */
-        owner->priority = waiter->priority;
+        /* Boost owner priority : le propriétaire peut être chaîné dans une
+         * file d'exécution indexée par sa priorité, la changer en place
+         * corromprait les files. */
+        scheduler_change_priority(owner, waiter->priority);
     }
 }
 
@@ -89,7 +91,7 @@ static void mutex_restore_priority(mutex_t *mutex)
     
     /* Restore to base priority */
     /* Note: In a full implementation, we'd check all mutexes held by this thread */
-    owner->priority = owner->base_priority;
+    scheduler_change_priority(owner, owner->base_priority);
 }
 
 int mutex_lock(mutex_t *mutex)

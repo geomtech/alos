@@ -78,6 +78,10 @@ uint32_t smp_this_cpu_id(void);
  * état défini. Doit être appelé par le BSP après vmm_init/mmio_init.
  */
 void smp_init(void);
+/* Mot présent dans la ligne de commande noyau Limine. */
+bool smp_cmdline_has(const char *word);
+/* Un AP inactif compatible avec ce masque d'affinité existe. */
+bool smp_idle_ap_for(uint32_t affinity);
 
 /*
  * Autorise les AP à exécuter des threads Ring 3 (après
@@ -146,5 +150,10 @@ uint32_t smp_get_lapic_ticks_per_ms(void);
 
 /* Arrêt noyau explicite (BSP + AP) quand la sûreté SMP ne peut être garantie. */
 void smp_panic(const char *reason) __attribute__((noreturn));
+
+/* NMI du détecteur de blocage dur : écrit l'état du BSP sur COM1. Retourne
+ * false si la NMI ne vient pas du détecteur. */
+struct interrupt_frame;
+bool smp_lockup_nmi(struct interrupt_frame *f);
 
 #endif /* X86_64_SMP_H */

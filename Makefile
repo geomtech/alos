@@ -69,8 +69,8 @@ MMIO_OBJ = src/kernel/mmio/mmio.o src/kernel/mmio/pci_mmio.o
 MM_SRC = src/mm/pmm.c src/mm/kheap.c src/mm/vmm.c src/mm/vm.c
 MM_OBJ = src/mm/pmm.o src/mm/kheap.o src/mm/vmm.o src/mm/vm.o
 KERNEL_OBJ += src/kernel/futex.o
-KERNEL_OBJ += src/kernel/thread_lifecycle.o
-KERNEL_SRC += src/kernel/tls.c src/kernel/futex.c src/kernel/thread_lifecycle.c
+KERNEL_OBJ += src/kernel/thread_lifecycle.o src/kernel/kprof.o
+KERNEL_SRC += src/kernel/tls.c src/kernel/futex.c src/kernel/thread_lifecycle.c src/kernel/kprof.c
 
 # Drivers
 DRIVERS_SRC = src/drivers/pci.c src/drivers/ata.c src/drivers/net/pcnet.c src/drivers/net/virtio_net.c src/drivers/net/e1000e.c src/drivers/virtio/virtio_mmio.c src/drivers/virtio/virtio_transport.c src/drivers/virtio/virtio_pci_modern.c
@@ -377,7 +377,7 @@ fs_root: disk_structure userland
 	@cp -v src/userland/exec-test fs_root/bin/
 	@cp -v src/userland/mmap-test fs_root/bin/
 	@cp -v src/userland/gpu-test src/userland/desktop-gpu-test src/userland/net-info-test fs_root/bin/
-	@cp -v src/userland/simd-context-test src/userland/tls-test src/userland/time-test src/userland/pthread-test src/userland/pthread-rwlock-test src/userland/semaphore-test src/userland/rusage-test src/userland/pthread-attr-test src/userland/thread-id-test src/userland/calendar-test src/userland/libc-common-test src/userland/libm-complete-test src/userland/fd-io-test src/userland/fs-metadata-test src/userland/strtod-test src/userland/printf-test src/userland/wide-format-test src/userland/crt-cxx-test src/userland/tls-cxx-test fs_root/bin/
+	@cp -v src/userland/simd-context-test src/userland/tls-test src/userland/time-test src/userland/pthread-test src/userland/pthread-rwlock-test src/userland/semaphore-test src/userland/malloc-test src/userland/string-test src/userland/tcp-rx-bench src/userland/wake-bench src/userland/rusage-test src/userland/pthread-attr-test src/userland/thread-id-test src/userland/calendar-test src/userland/libc-common-test src/userland/libm-complete-test src/userland/fd-io-test src/userland/fs-metadata-test src/userland/strtod-test src/userland/printf-test src/userland/wide-format-test src/userland/crt-cxx-test src/userland/tls-cxx-test fs_root/bin/
 	@cp -v src/userland/env-test src/userland/uname-test fs_root/bin/
 	@cp -v src/userland/posix-file-test src/userland/pipe-test src/userland/socket-test src/userland/udp-test src/userland/inet-test src/userland/entropy-test fs_root/bin/
 	@cp -v src/userland/stdio-file-test fs_root/bin/

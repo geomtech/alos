@@ -62,10 +62,14 @@ if ($ContentShellPath) {
     }
     $contentUri = $null
     if (-not [Uri]::TryCreate($ContentShellUrl, [UriKind]::Absolute, [ref]$contentUri) -or
-        $contentUri.Scheme -notin @("http", "https", "file") -or $contentUri.UserInfo) {
+        $contentUri.Scheme -notin @("http", "https", "file", "about") -or $contentUri.UserInfo) {
         throw "ContentShellUrl exige une URL HTTP(S) ou file sans identifiants."
     }
-    if ($contentUri.Scheme -eq "file") {
+    if ($contentUri.Scheme -eq "about") {
+        # Page vide : l'origine journalisee est about:blank ou null.
+        $contentOriginPattern = "(?:about:blank|null)"
+        $contentFinalOriginPattern = $contentOriginPattern
+    } elseif ($contentUri.Scheme -eq "file") {
         $contentOriginPattern = "file://"
         $contentFinalOriginPattern = $contentOriginPattern
     } else {

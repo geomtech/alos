@@ -3,13 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-size_t strlen(const char *str) {
-  size_t len = 0;
-  while (str[len]) {
-    len++;
-  }
-  return len;
-}
+
 
 int strcmp(const char *s1, const char *s2) {
   while (*s1 && (*s1 == *s2)) {
@@ -163,64 +157,168 @@ void *memset(void *ptr, int value, size_t n) {
   return ret;
 }
 
-void *memcpy(void *dest, const void *src, size_t n) {
-  void *ret = dest;
-  uint8_t *dst = (uint8_t *)dest;
-  const uint8_t *source = (const uint8_t *)src;
+/* Copies et recherches SSE2 (ligne de base x86-64), façon musl/glibc :
+ * petites tailles par chargements chevauchants sans boucle, grandes par
+ * blocs de 16 octets ou rep movsb (ERMS). Chromium passe une grande part de
+ * son temps CPU dans memcpy/memmove (vecteurs WTF/std, tampons réseau). */
+#include <emmintrin.h>
 
-  if (n >= 64 && cpu_has_erms()) {
-    size_t count = n;
-    __asm__ volatile("cld; rep movsb"
-                     : "+D"(dst), "+S"(source), "+c"(count)
-                     :
-                     : "memory", "cc");
-    return ret;
-  }
+typedef uint64_t u64_unaligned __attribute__((may_alias, aligned(1)));
+typedef uint32_t u32_unaligned __attribute__((may_alias, aligned(1)));
+typedef uint16_t u16_unaligned __attribute__((may_alias, aligned(1)));
 
-  if (n >= 16) {
-    uint64_t *dst64 = (uint64_t *)dst;
-    const uint64_t *src64 = (const uint64_t *)source;
-    size_t qwords = n / 8;
-    __asm__ volatile("cld; rep movsq"
-                     : "+D"(dst64), "+S"(src64), "+c"(qwords)
-                     :
-                     : "memory", "cc");
-    dst = (uint8_t *)dst64;
-    source = (const uint8_t *)src64;
-    n &= 7;
-  }
-
-  while (n--)
-    *dst++ = *source++;
-  return ret;
+static inline __m128i load16(const unsigned char *p) {
+  return _mm_loadu_si128((const __m128i *)p);
+}
+static inline void store16(unsigned char *p, __m128i v) {
+  _mm_storeu_si128((__m128i *)p, v);
 }
 
-void *memmove(void *dest, const void *src, size_t n) {
-  unsigned char *d = (unsigned char *)dest;
-  const unsigned char *s = (const unsigned char *)src;
-  if (d < s) {
-    while (n--)
-      *d++ = *s++;
-  } else {
-    d += n;
-    s += n;
-    while (n--)
-      *--d = *--s;
+/* n <= 32 : tout est lu avant d'écrire, donc sûr même en recouvrement. */
+static inline void copy_small(unsigned char *d, const unsigned char *s,
+                              size_t n) {
+  if (n >= 16) {
+    __m128i a = load16(s), b = load16(s + n - 16);
+    store16(d, a);
+    store16(d + n - 16, b);
+  } else if (n >= 8) {
+    uint64_t a = *(const u64_unaligned *)s;
+    uint64_t b = *(const u64_unaligned *)(s + n - 8);
+    *(u64_unaligned *)d = a;
+    *(u64_unaligned *)(d + n - 8) = b;
+  } else if (n >= 4) {
+    uint32_t a = *(const u32_unaligned *)s;
+    uint32_t b = *(const u32_unaligned *)(s + n - 4);
+    *(u32_unaligned *)d = a;
+    *(u32_unaligned *)(d + n - 4) = b;
+  } else if (n >= 2) {
+    uint16_t a = *(const u16_unaligned *)s;
+    uint16_t b = *(const u16_unaligned *)(s + n - 2);
+    *(u16_unaligned *)d = a;
+    *(u16_unaligned *)(d + n - 2) = b;
+  } else if (n) {
+    *d = *s;
   }
+}
+
+/* Copie vers le haut, sûre si d <= s (le dernier bloc est lu en premier). */
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) static void copy_forward(unsigned char *d, const unsigned char *s,
+                              size_t n) {
+  if (n >= 2048 && cpu_has_erms()) {
+    __asm__ volatile("cld; rep movsb"
+                     : "+D"(d), "+S"(s), "+c"(n)
+                     :
+                     : "memory", "cc");
+    return;
+  }
+  __m128i tail = load16(s + n - 16);
+  unsigned char *end = d + n - 16;
+  while (d < end) {
+    __m128i a = load16(s);
+    store16(d, a);
+    d += 16;
+    s += 16;
+  }
+  store16(end, tail);
+}
+
+/* Copie vers le bas, sûre si d > s (le premier bloc est lu en premier). */
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) static void copy_backward(unsigned char *d, const unsigned char *s,
+                               size_t n) {
+  __m128i head = load16(s);
+  unsigned char *start = d;
+  d += n;
+  s += n;
+  while (d > start + 16) {
+    d -= 16;
+    s -= 16;
+    __m128i a = load16(s);
+    store16(d, a);
+  }
+  store16(start, head);
+}
+
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) void *memcpy(void *dest, const void *src, size_t n) {
+  if (n <= 32) copy_small(dest, src, n);
+  else copy_forward(dest, src, n);
   return dest;
 }
 
-int memcmp(const void *s1, const void *s2, size_t n) {
-  const unsigned char *p1 = (const unsigned char *)s1;
-  const unsigned char *p2 = (const unsigned char *)s2;
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) void *memmove(void *dest, const void *src, size_t n) {
+  unsigned char *d = dest;
+  const unsigned char *s = src;
+  if (n <= 32) copy_small(d, s, n);
+  else if ((uintptr_t)d - (uintptr_t)s >= n) copy_forward(d, s, n);
+  else copy_backward(d, s, n);
+  return dest;
+}
+
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) int memcmp(const void *s1, const void *s2, size_t n) {
+  const unsigned char *a = s1, *b = s2;
+  while (n >= 16) {
+    unsigned mask = (unsigned)_mm_movemask_epi8(
+        _mm_cmpeq_epi8(load16(a), load16(b)));
+    if (mask != 0xFFFF) {
+      unsigned i = (unsigned)__builtin_ctz(~mask);
+      return a[i] - b[i];
+    }
+    a += 16;
+    b += 16;
+    n -= 16;
+  }
   while (n--) {
-    if (*p1 != *p2)
-      return *p1 - *p2;
-    p1++;
-    p2++;
+    if (*a != *b) return *a - *b;
+    a++;
+    b++;
   }
   return 0;
 }
+
+/* Lectures alignées sur 16 octets : jamais à cheval sur une page. */
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) void *memchr(const void *ptr, int c, size_t n) {
+  const unsigned char *p = ptr;
+  if (!n) return NULL;
+  __m128i needle = _mm_set1_epi8((char)c);
+  uintptr_t offset = (uintptr_t)p & 15;
+  const unsigned char *block = p - offset;
+  unsigned mask = (unsigned)_mm_movemask_epi8(
+                      _mm_cmpeq_epi8(_mm_load_si128((const __m128i *)block), needle))
+                  >> offset;
+  size_t avail = 16 - offset;
+  for (;;) {
+    if (mask) {
+      size_t i = (size_t)__builtin_ctz(mask);
+      return i < n ? (void *)(p + i) : NULL;
+    }
+    if (n <= avail) return NULL;
+    n -= avail;
+    p += avail;
+    avail = 16;
+    mask = (unsigned)_mm_movemask_epi8(
+        _mm_cmpeq_epi8(_mm_load_si128((const __m128i *)p), needle));
+  }
+}
+
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) size_t strlen(const char *str) {
+  const __m128i zero = _mm_setzero_si128();
+  uintptr_t offset = (uintptr_t)str & 15;
+  const char *block = str - offset;
+  unsigned mask = (unsigned)_mm_movemask_epi8(
+                      _mm_cmpeq_epi8(_mm_load_si128((const __m128i *)block), zero))
+                  >> offset;
+  if (mask) return (size_t)__builtin_ctz(mask);
+  for (;;) {
+    block += 16;
+    mask = (unsigned)_mm_movemask_epi8(
+        _mm_cmpeq_epi8(_mm_load_si128((const __m128i *)block), zero));
+    if (mask) return (size_t)(block - str) + (size_t)__builtin_ctz(mask);
+  }
+}
+
+
+
+
+
 
 char *strchr(const char *str, int c) {
   while (*str != (char)c) {
@@ -271,12 +369,4 @@ char *strdup(const char *str) {
   return new_str;
 }
 
-void *memchr(const void *ptr, int c, size_t n) {
-  const unsigned char *p = (const unsigned char *)ptr;
-  while (n--) {
-    if (*p == (unsigned char)c)
-      return (void *)p;
-    p++;
-  }
-  return NULL;
-}
+

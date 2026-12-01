@@ -16,7 +16,11 @@
 
 /* Receive buffer size per socket */
 #define TCP_RECV_BUFFER_SIZE    4096
-#define TCP_ACTIVE_RECV_SIZE    32768
+/* Tampon des sockets natifs : 256 Kio, annoncés avec l'option window scale
+ * (RFC 7323), comme tcp_rmem sous Linux. Sans elle, la fenêtre plafonne à
+ * 64 Kio et le débit à fenêtre / aller-retour. */
+#define TCP_ACTIVE_RECV_SIZE    262144
+#define TCP_RCV_WSCALE          3
 
 /* Default TCP window size */
 #define TCP_WINDOW_SIZE         4096
@@ -125,7 +129,8 @@ typedef struct tcp_socket {
     uint32_t    ack;            /* Their sequence number (next byte expected) */
     
     /* Window */
-    uint16_t    window;         /* Our receive window size */
+    uint32_t    window;         /* Our receive window size */
+    uint8_t     rcv_wscale;     /* décalage window scale accepté par le pair */
     
     /* Flags internes */
     uint8_t     flags;          /* Internal flags (awaiting ACK, etc.) */
@@ -133,10 +138,10 @@ typedef struct tcp_socket {
     /* Receive buffer (circular) */
     uint8_t     recv_buffer[TCP_RECV_BUFFER_SIZE];
     uint8_t*    active_recv_buffer; /* données suivies du bitmap des octets hors ordre */
-    uint16_t    recv_head;      /* Where to write next */
-    uint16_t    recv_tail;      /* Where to read next */
-    uint16_t    recv_count;     /* octets contigus lisibles */
-    uint16_t    recv_pending;   /* octets hors ordre en attente */
+    uint32_t    recv_head;      /* Where to write next */
+    uint32_t    recv_tail;      /* Where to read next */
+    uint32_t    recv_count;     /* octets contigus lisibles */
+    uint32_t    recv_pending;   /* octets hors ordre en attente */
     bool        recv_fin_pending;
     uint32_t    recv_fin_seq;
     uint64_t    recv_generation; /* passages à lisible pour epoll edge-triggered */
@@ -148,7 +153,7 @@ typedef struct tcp_socket {
     wait_queue_t accept_waitqueue; /* IRQ-safe wait queue for accept (LISTEN sockets) */
 } tcp_socket_t;
 
-static inline uint16_t tcp_recv_capacity(const tcp_socket_t* sock)
+static inline uint32_t tcp_recv_capacity(const tcp_socket_t* sock)
 {
     return sock->active_recv_buffer ? TCP_ACTIVE_RECV_SIZE : TCP_RECV_BUFFER_SIZE;
 }

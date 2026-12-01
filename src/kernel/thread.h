@@ -256,6 +256,15 @@ struct thread {
     volatile uint8_t smp_user_ready;    /* rsp = frame Ring 3, éligible pour un AP */
     uint64_t smp_cr2;                   /* CR2 d'un #PF reçu sur un AP */
     uint32_t smp_entry_cpu;             /* CPU d'origine de l'entrée noyau */
+    uint64_t kprof_handoff_tsc;         /* rdtsc du transfert vers le BSP */
+    uint32_t kprof_slot;                /* entrée transférée (kprof.h) */
+    /* futex_wait garé depuis un AP (futex.c) : rsp est la trame Ring 3,
+     * le résultat est déjà dans rax. Protégé par g_futex_lock. */
+    void *futex_park_slot;
+    uint8_t sys_slept;                  /* l'appel système courant a dormi (BSP) */
+    uint64_t futex_park_deadline;       /* tick d'expiration, 0 = aucun */
+    thread_t *futex_park_next;          /* liste des attentes datées */
+    thread_t *futex_park_prev;
 };
 
 /* ========================================
@@ -394,6 +403,19 @@ bool thread_kill(thread_t *thread, int status);
  * Retourne le thread courant.
  */
 thread_t *thread_current(void);
+
+/* Priorité effective (héritage de priorité), file mise à jour. */
+void scheduler_change_priority(thread_t *thread, thread_priority_t priority);
+
+/* Rend éligible (AP ou BSP) un thread bloqué dont rsp est une trame Ring 3
+ * prête : sa reprise ne nécessite aucun code noyau. */
+void scheduler_wake_user_frame(thread_t *thread);
+
+/* Vrai une fois l'ordonnanceur démarré. */
+bool scheduler_is_active(void);
+
+/* Vrai pour le thread idle du BSP. */
+bool thread_is_idle(thread_t *thread);
 
 /**
  * Retourne le TID du thread courant.

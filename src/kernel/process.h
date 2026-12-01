@@ -124,6 +124,9 @@ typedef struct process {
 
   /* ===== GUI / Framebuffer ===== */
   bool uses_framebuffer; /* Le processus utilise le framebuffer (GUI) */
+  /* Attendu par process_join : seul ce dernier le libère (ni le reaper
+   * comme orphelin, ni un waitpid concurrent). */
+  bool kernel_joined;
 
 } process_t;
 
@@ -236,6 +239,8 @@ int process_exec_and_wait(const char *filename, int argc, char **argv);
  * @return          Pointeur vers le processus créé, ou NULL si erreur
  */
 process_t *process_spawn(const char *filename, int argc, char **argv);
+/* Comme process_spawn, pour un appelant qui fera process_join (seul à le libérer). */
+process_t *process_spawn_joined(const char *filename, int argc, char **argv);
 
 /**
  * Duplique le processus user courant et son contexte d'exécution.

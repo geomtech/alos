@@ -24,6 +24,8 @@
 #include "../../kernel/thread.h"
 #include "../../kernel/process.h"
 #include "../../kernel/syscall.h"
+#include "../../kernel/kprof.h"
+#include "../../kernel/futex.h"
 #include "../../kernel/mmio/mmio.h"
 #include "../../mm/vmm.h"
 #include "../../mm/vm.h"
@@ -57,6 +59,7 @@
 #define LAPIC_LVT_MASKED 0x10000
 #define LAPIC_TIMER_PERIODIC (1u << 17)
 #define LAPIC_ICR_ASSERT 0x4000
+#define LAPIC_ICR_NMI 0x400 /* livraison NMI (vecteur ignoré) */
 #define LAPIC_ICR_PENDING (1u << 12)
 #define X2APIC_MSR(reg) (0x800 + ((reg) >> 4))
 
@@ -408,8 +411,8 @@ static void ap_release_mm(struct smp_cpu *c) {
 }
 
 static void ap_stop_idle_timer(struct smp_cpu *c) {
-  /* L'AP 1 reste le chien de garde des IRQ du BSP en mode PIC. */
-  if (!c->sched_timer_running || (c->cpu_id == 1 && !apic_is_active())) return;
+  /* L'AP 1 garde aussi le détecteur de blocage dur du BSP. */
+  if (!c->sched_timer_running || c->cpu_id == 1) return;
   lapic_write(c->x2apic, LAPIC_REG_TIMER_INIT, 0);
   c->sched_timer_running = false;
 }
@@ -434,6 +437,21 @@ static uint64_t ap_go_idle(struct smp_cpu *c, uint32_t index) {
 
 static uint64_t ap_handoff(struct smp_cpu *c, uint32_t index, thread_t *t,
                            struct interrupt_frame *f);
+
+struct ap_park_ctx {
+  struct smp_cpu *c;
+  thread_t *t;
+  struct interrupt_frame *f;
+};
+
+/* Appelé par futex_park_ap juste avant la mise en file : après, un autre CPU
+ * peut reprendre ou terminer le thread. */
+static void ap_park_publish(void *arg) {
+  struct ap_park_ctx *p = (struct ap_park_ctx *)arg;
+  ap_save_user(p->t, p->f);
+  p->c->current = NULL;
+  ap_release_mm(p->c);
+}
 
 static uint64_t ap_resume(struct smp_cpu *c, uint32_t index, thread_t *n) {
   struct interrupt_frame *f = (struct interrupt_frame *)n->rsp;
@@ -495,6 +513,8 @@ static uint64_t ap_handoff(struct smp_cpu *c, uint32_t index, thread_t *t,
   k->rflags = 0x002;
   k->rsp = (uint64_t)f;
   k->ss = GDT_KERNEL_DATA;
+  t->kprof_slot = kprof_slot_of(f);
+  t->kprof_handoff_tsc = kprof_rdtsc();
   t->rsp = (uint64_t)k;
   t->smp_entry_cpu = index;
   c->current = NULL;
@@ -545,7 +565,118 @@ static uint32_t wd_stall;
 static volatile uint32_t pic_kick_req;
 static volatile uint32_t pic_kick_count;
 
+/*
+ * Détecteur de blocage dur du BSP, d'après le watchdog NMI de Linux
+ * (kernel/watchdog_hld.c) : l'AP 1 compte ses ticks ; si le BSP n'a ni reçu
+ * de tick ni changé de thread pendant LOCKUP_TICKS, il lui envoie une NMI.
+ * Le BSP écrit alors son état directement sur COM1 (aucun verrou : klog peut
+ * être celui qui bloque), puis reprend. Si ses ticks avancent, un BSP en
+ * Ring 3 ou dans idle n'est pas bloqué : la NMI est alors ignorée.
+ */
+#define LOCKUP_TICKS 4000u
+#define LOCKUP_MAX_REPORTS 4u
+static uint64_t lk_last_ticks, lk_last_switches;
+static thread_t *lk_last_thread;
+static uint32_t lk_stall, lk_reports;
+static volatile uint32_t lockup_nmi_req;
+static volatile uint32_t lockup_ticks_stalled;
+
+static void bsp_lockup_watchdog(void) {
+  if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return;
+  thread_t *cur = __atomic_load_n(&cpus[0].current, __ATOMIC_RELAXED);
+  uint64_t ticks = timer_get_irq_count();
+  uint64_t switches = cur ? cur->context_switches : 0;
+  if (ticks != lk_last_ticks && (cur != lk_last_thread ||
+                                 switches != lk_last_switches || thread_is_idle(cur))) {
+    lk_last_ticks = ticks;
+    lk_last_thread = cur;
+    lk_last_switches = switches;
+    lk_stall = 0;
+    return;
+  }
+  if (cur != lk_last_thread || switches != lk_last_switches) {
+    lk_last_thread = cur;
+    lk_last_switches = switches;
+    lk_stall = 0;
+    return;
+  }
+  if (++lk_stall < LOCKUP_TICKS || lk_reports >= LOCKUP_MAX_REPORTS) return;
+  lk_stall = 0;
+  lockup_ticks_stalled = timer_get_irq_count() == lk_last_ticks;
+  __atomic_store_n(&lockup_nmi_req, 1, __ATOMIC_SEQ_CST);
+  lapic_send_ipi(cpus[0].lapic_id, LAPIC_ICR_NMI);
+}
+
+static void raw_putc(char ch) {
+  for (uint32_t i = 0; i < 100000 && !(inb(0x3FD) & 0x20); i++)
+    __asm__ volatile("pause");
+  outb(0x3F8, (uint8_t)ch);
+}
+
+static void raw_puts(const char *str) {
+  while (*str) raw_putc(*str++);
+}
+
+static void raw_hex(uint64_t v) {
+  static const char digits[] = "0123456789abcdef";
+  raw_puts("0x");
+  for (int shift = 60; shift >= 0; shift -= 4) raw_putc(digits[(v >> shift) & 15]);
+}
+
+static void raw_kv(const char *key, uint64_t v) {
+  raw_puts(key);
+  raw_hex(v);
+}
+
+bool smp_lockup_nmi(struct interrupt_frame *f) {
+  if (!__atomic_exchange_n(&lockup_nmi_req, 0, __ATOMIC_SEQ_CST)) return false;
+  thread_t *t = thread_current();
+  /* Ticks arrêtés : toujours anormal (IRQ perdue, HLT avec IF=0...). Sinon
+   * seul un BSP coincé en Ring 0 hors idle est un blocage. */
+  if (!lockup_ticks_stalled && ((f->cs & 3) == 3 || thread_is_idle(t)))
+    return true;
+  lk_reports++;
+  raw_puts("\n[LOCKUP] BSP sans progres depuis ~4 s");
+  raw_kv(" rip=", f->rip);
+  raw_kv(" rsp=", f->rsp);
+  raw_kv(" rflags=", f->rflags);
+  raw_kv(" ticks=", timer_get_irq_count());
+  raw_kv(" ticks_stalled=", lockup_ticks_stalled);
+  raw_puts("\n[LOCKUP] thread ");
+  if (t) {
+    raw_puts(t->name);
+    raw_kv(" tid=", t->tid);
+    raw_kv(" state=", (uint64_t)t->state);
+  }
+  raw_kv(" rax=", f->rax);
+  raw_kv(" rdi=", f->rdi);
+  raw_kv(" rsi=", f->rsi);
+  raw_puts("\n[LOCKUP] pile (adresses .text) :");
+  const uint64_t *sp = (const uint64_t *)f->rsp;
+  uint64_t words = (0x2000 - (f->rsp & 0xFFF)) / 8;
+  for (uint64_t i = 0, n = 0; i < words && n < 24; i++) {
+    uint64_t v = sp[i];
+    if (v >= 0xFFFFFFFF80000000ULL && v < 0xFFFFFFFF80800000ULL) {
+      raw_putc(' ');
+      raw_hex(v);
+      n++;
+    }
+  }
+  for (uint32_t i = 1; i <= ap_last_index; i++) {
+    thread_t *a = cpus[i].current;
+    raw_kv("\n[LOCKUP] cpu ", i);
+    raw_kv(" state=", __atomic_load_n(&cpus[i].state, __ATOMIC_RELAXED));
+    raw_kv(" idle=", (__atomic_load_n(&idle_mask, __ATOMIC_RELAXED) >> i) & 1);
+    raw_kv(" tid=", a ? a->tid : 0);
+    raw_kv(" flush_req=", cpus[i].flush_req);
+    raw_kv(" flush_ack=", cpus[i].flush_ack);
+  }
+  raw_puts("\n");
+  return true;
+}
+
 static void bsp_tick_watchdog(void) {
+  bsp_lockup_watchdog();
   if (apic_is_active()) return;
   if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return;
   uint64_t ticks = timer_get_irq_count();
@@ -612,6 +743,16 @@ uint64_t smp_ap_trap(struct interrupt_frame *f, uint64_t index) {
   if ((f->cs & 3) != 3) ap_fatal(c, f);
 
   if (!t->should_terminate) {
+    if (vec == 0x80 && (uint32_t)f->rax == SYS_FUTEX_WAIT && t->owner) {
+      struct ap_park_ctx park = {c, t, f};
+      int r = futex_park_ap(t, f, ap_park_publish, &park);
+      if (r != FUTEX_PARK_SLOW) {
+        c->ap_direct_syscalls++;
+        if (r == FUTEX_PARKED) return ap_next(c, (uint32_t)index);
+        ap_process_flush(c);
+        return (uint64_t)f;
+      }
+    }
     if (vec == 0x80) {
       if (syscall_try_ap_fast(f)) {
         c->ap_direct_syscalls++;
@@ -640,6 +781,7 @@ uint64_t smp_ap_trap(struct interrupt_frame *f, uint64_t index) {
   }
 
   if (vec == SMP_VEC_TIMER) {
+    kprof_sample_user(f->rip);
     t->cpu_ticks += elapsed;
     c->busy_ticks += elapsed;
     if (t->time_slice_remaining > elapsed) t->time_slice_remaining -= elapsed;
@@ -665,8 +807,12 @@ uint64_t smp_bsp_dispatch(struct interrupt_frame *f) {
   thread_t *t = thread_current();
   if (t->should_terminate) thread_exit(t->exit_status);
   uint64_t vec = f->int_no;
+  uint64_t start = kprof_rdtsc();
+  uint32_t slot = t->kprof_slot;
+  uint64_t wait = start - t->kprof_handoff_tsc;
   if (vec == 0x80) syscall_dispatcher((syscall_regs_t *)f);
   else if (vec < 32) exception_handler_cr2(f, vec == 14 ? t->smp_cr2 : 0);
+  kprof_handoff(slot, wait, kprof_rdtsc() - start);
   t->smp_entry_cpu = 0;
   if (t->should_terminate) thread_exit(t->exit_status);
   if (smp_should_offload(t)) return scheduler_preempt_force(f);
@@ -679,17 +825,30 @@ uint64_t smp_bsp_resched(struct interrupt_frame *f) {
   if (!apic_is_active() &&
       __atomic_exchange_n(&pic_kick_req, 0, __ATOMIC_SEQ_CST))
     bsp_pic_kick();
-  return scheduler_preempt_force(f);
+  kprof_event(KPROF_EV_RESCHED);
+  uint64_t rsp = scheduler_preempt_force(f);
+  if (rsp) kprof_event(KPROF_EV_RESCHED_SWITCH);
+  return rsp;
 }
 
 /* Sortie d'un appel système natif du BSP : un thread dont l'affinité exclut le
- * CPU 0 ne doit pas reprendre en Ring 3 sur le BSP. */
+ * CPU 0 ne doit pas reprendre en Ring 3 sur le BSP. Un thread qui a dormi
+ * dans l'appel est confié à un AP inactif plutôt que de rester sur le BSP
+ * (sinon les threads s'y accumulent : chaque attente suivante reprend là). */
 uint64_t smp_bsp_syscall_exit(struct interrupt_frame *f) {
   thread_t *t = thread_current();
-  if (t == NULL || (f->cs & 3) != 3 || (t->cpu_affinity & 1u)) return 0;
+  if (t == NULL || (f->cs & 3) != 3) return 0;
+  bool slept = t->sys_slept;
+  t->sys_slept = 0;
   if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return 0;
+  if ((t->cpu_affinity & 1u) && !(slept && smp_should_offload(t))) return 0;
   __asm__ volatile("cli" ::: "memory");
   return scheduler_preempt_force(f);
+}
+
+bool smp_idle_ap_for(uint32_t affinity) {
+  if (!__atomic_load_n(&sched_active, __ATOMIC_ACQUIRE)) return false;
+  return (__atomic_load_n(&idle_mask, __ATOMIC_ACQUIRE) & affinity & ~1u) != 0;
 }
 
 int smp_should_offload(struct thread *t) {
@@ -883,6 +1042,8 @@ static bool cmdline_has(const char *word) {
   }
   return false;
 }
+
+bool smp_cmdline_has(const char *word) { return cmdline_has(word); }
 
 /* LAPIC du BSP : reçoit les IPI ; LINT0 en ExtINT pour garder le PIC 8259. */
 static int bsp_lapic_setup(void) {

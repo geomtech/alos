@@ -4,7 +4,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ALOS_SHM_MAX_SIZE (16U * 1024U * 1024U)
+#define ALOS_SHM_MAX_SIZE (256U * 1024U * 1024U) /* = SHM_MAX_SIZE du noyau */
 /* Descripteurs natifs immuables en taille, pas des fichiers VFS. */
 int alos_shm_create(size_t size);
 int alos_shm_readonly(int fd);

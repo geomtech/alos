@@ -1,6 +1,8 @@
 /* src/kernel/timer.c - PIT Timer & RTC Driver Implementation */
 #include "timer.h"
 #include "thread.h"
+#include "kprof.h"
+#include "../arch/x86_64/idt.h"
 #include "../arch/x86_64/apic.h"
 #include "../arch/x86_64/cpu.h"
 #include "../arch/x86_64/io.h"
@@ -21,6 +23,9 @@ static volatile uint64_t g_timer_ticks = 0;
  * repli sur g_timer_ticks. */
 static uint64_t g_tsc_base = 0;
 static uint64_t g_tsc_per_ms = 0;
+/* Durée d'attente active avant HLT pour un CPU inoccupé (cycles TSC, 0 sans
+ * TSC constant). Lu par la boucle idle des AP (smp_entry.s). */
+uint64_t g_idle_poll_cycles = 0;
 static volatile uint64_t g_clock_last_ms = 0;
 
 /* Fréquence actuelle du timer en Hz */
@@ -171,6 +176,13 @@ uint64_t timer_handler_preempt(void *frame)
         return 0;
     }
 
+    if (kprof_enabled()) {
+        thread_t *cur = thread_current();
+        interrupt_frame_t *f = (interrupt_frame_t *)frame;
+        kprof_bsp_tick(thread_is_idle(cur) ? 0 : ((f->cs & 3) == 3 ? 1 : 2));
+        if ((f->cs & 3) == 3) kprof_sample_user(f->rip);
+    }
+
     /* Gestion du temps et réveil des threads endormis */
     scheduler_tick();
 
@@ -230,6 +242,8 @@ void timer_init(uint32_t frequency)
         if (per_ms) {
             g_tsc_base = read_tsc();
             g_tsc_per_ms = per_ms;
+            /* 200 us, la valeur par défaut de guest_halt_poll_ns (Linux). */
+            g_idle_poll_cycles = per_ms / 5;
             KLOG_INFO_DEC("TIMER", "TSC clock (kHz): ", (uint32_t)per_ms);
         } else {
             KLOG_WARN("TIMER", "TSC calibration failed, using timer IRQ count");
