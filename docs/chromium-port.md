@@ -2369,6 +2369,22 @@ privee apres `ipconfig /flushdns`, cache desactive, environ 0,7 s.
   (256 Kio avec window scale ; slirp ne negocie pas l'option, donc 64 Kio
   sous QEMU user-net).
 
+### about:blank : ou partent les 0,41 s avant le commit (2026-12-02)
+
+`test-vm.ps1 -ContentShellUrl about:blank` est accepte. Six runs WHPX,
+`-Cpu max`, kprof (guide, navigation start -> commit) : 4 vCPU 410 / 419 /
+425 ms, 1 vCPU 492 / 523 ms ; le nombre de CPU change peu le plancher.
+Fenetre kprof de 500 ms couvrant l'essentiel de l'intervalle (4 vCPU) : le
+BSP execute 286 ticks Ring 3, 88 noyau, 9 idle ; les AP sont inactifs (AP1
+12 ticks occupes sur 581). Ces ~290 ms sont donc du calcul sur un seul thread
+(le profil RIP est plat : initialisation ICU `XLikelySubtagsData::load`,
+`IsolateGroup`, singletons Blink, `PartitionBucket::SlowPathAlloc`), pas
+une attente ni un defaut du planificateur. Les fautes de page de la fenetre
+(~1700 anonymes, ~330 readaround) restent inferieures a 90 ms de noyau.
+Pas de correctif noyau identifie : le gain passe par moins de travail
+d'initialisation dans content_shell ou par l'execution de ce thread sur les
+AP en parallele de l'I/O, pas par un chemin noyau lent.
+
 ### Prochaines etapes, dans l'ordre
 
 1. **SMP et COW** : renforcer les tests concurrents, mesurer Chromium et
