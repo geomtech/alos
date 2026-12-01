@@ -302,6 +302,10 @@ bilan de la période et les douze entrées les plus coûteuses
 (`sys <numéro ALOS>` ou `exc <vecteur>`). Sans l'option, le coût se limite à
 deux `rdtsc` et quelques additions atomiques par entrée.
 
+La période du rapport est de 5 s ; les mots `kprof500` et `kprof100` de la
+cmdline la ramènent à 500 ms ou 100 ms. À 100 ms le journal série (WHPX)
+occupe la majeure partie du BSP et fausse la mesure : préférer 500 ms.
+
 Le même rapport échantillonne le RIP Ring 3 à chaque tick (BSP en Ring 3 et
 timer des AP), par paquets de 256 octets, comme un `perf top` minimal : les
 seize lignes `rip 0x…` les plus fréquentes se résolvent avec

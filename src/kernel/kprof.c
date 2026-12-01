@@ -265,10 +265,14 @@ static void kprof_dump_rips(char *line, char *end) {
   rip_dropped = 0;
 }
 
+/* Période du rapport : 5 s, 500 ms avec « kprof500 » ou 100 ms avec « kprof100 » (fenêtres
+     courtes pour isoler un intervalle de chargement). */
+static uint32_t report_ms = 5000;
+
 static void kprof_thread(void *arg) {
   (void)arg;
   for (;;) {
-    thread_sleep_ms(5000);
+    thread_sleep_ms(report_ms);
     kprof_dump();
   }
 }
@@ -278,7 +282,9 @@ void kprof_init(void) {
   ms0 = timer_get_uptime_ms();
   enabled = smp_cmdline_has("kprof");
   if (!enabled) return;
-  KLOG_INFO("KPROF", "kernel profiling enabled, report every 5 s");
+  if (smp_cmdline_has("kprof500")) report_ms = 500;
+  if (smp_cmdline_has("kprof100")) report_ms = 100;
+  KLOG_INFO_DEC("KPROF", "kernel profiling enabled, report period ms", report_ms);
   thread_create("kprof", kprof_thread, NULL, THREAD_DEFAULT_STACK_SIZE,
                 THREAD_PRIORITY_HIGH);
 }
