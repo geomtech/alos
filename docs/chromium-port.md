@@ -2348,6 +2348,27 @@ nouvel allocateur ne profite a Chromium qu'apres un relink de content_shell
 avec la nouvelle `libc.a` (`test-vm.ps1` pour la libc, puis
 `build-chromium.ps1`).
 
+### Chargement de jw.org : mesures et outils (2026-11-29)
+
+Sous WHPX (4 vCPU), jw.org atteint le premier rendu en 2,07 s et onload en
+2,62 s (mediane de 5 runs, commit `84a4af5`). Reference : Edge en navigation
+privee apres `ipconfig /flushdns`, cache desactive, environ 0,7 s.
+
+- Le journal reseau de Chromium fonctionne :
+  `--log-net-log=/netlog.json`. content_shell ne se termine pas a la
+  fermeture de la fenetre : forcer l'ecriture disque (par exemple avec
+  `msync-test`) avant d'extraire le fichier.
+- Le tracage Perfetto (`--trace-startup`, `--trace-config-file`) n'ecrit
+  rien : `--trace-to-console` affiche « Tracing not initialized ».
+- Sans reseau, `about:blank`, une page `data:` et un fichier local font leur
+  premier rendu en 0,45 a 0,55 s, dont environ 0,41 s avant le commit, meme
+  pour `about:blank`.
+- La pile reseau a perdu deux defauts visibles dans ces journaux : la
+  premiere requete DNS etait jetee faute d'entree ARP (280 ms, corrige par
+  une file d'attente ARP), et la fenetre de reception TCP etait de 32 Kio
+  (256 Kio avec window scale ; slirp ne negocie pas l'option, donc 64 Kio
+  sous QEMU user-net).
+
 ### Prochaines etapes, dans l'ordre
 
 1. **SMP et COW** : renforcer les tests concurrents, mesurer Chromium et

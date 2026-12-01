@@ -309,6 +309,18 @@ seize lignes `rip 0x…` les plus fréquentes se résolvent avec
 de la libc (liste first-fit, fusion à chaque `free`, `futex_wake` à chaque
 déverrouillage) occupait environ 70 % du CPU utilisateur de content_shell.
 
+Deux lignes complètent le rapport : `pf` classe les fautes de page servies
+(`ap_anon`, `ap_shm`, `anon`, `readaround`, `file`, `cache`, `shm`, `cow`...),
+comme les compteurs de `/proc/vmstat` ; `ev` compte les IPI de reschedule du
+BSP (suivies d'un changement de thread ou ignorées) et classe l'attente des
+transferts (< 50 µs, < 500 µs, < 2 ms, au-delà). Le premier relevé de `ev`
+n'a pas encore d'histogramme (fréquence TSC mesurée au premier rapport).
+
+Outils de mesure en espace utilisateur : `wake-bench` (aller-retour condvar
+et pipe+poll entre deux threads, durée réelle de `nanosleep(1 ms)`) et
+`tcp-rx-bench <ip> <port> [octets]` (débit de réception TCP vers un serveur
+hôte qui renvoie le nombre d'octets demandé ; 10.0.2.2 sous QEMU user-net).
+
 ## Chemins rendus aux AP (novembre 2026)
 
 - **Futex parqués sur l'AP** (`futex_park_ap`) : `FUTEX_WAIT` ne passe plus
@@ -328,6 +340,22 @@ déverrouillage) occupait environ 70 % du CPU utilisateur de content_shell.
   n'arrive jamais.
 - **Héritage de priorité** : `scheduler_change_priority` retire et réinsère
   le thread ; modifier `priority` d'un thread chaîné corrompait la file.
+
+- **`getentropy`** (`entropy_try_ap`) : CRNG ChaCha20 par CPU, clé de base
+  semée par virtio-rng et renouvelée toutes les 300 s, clé du CPU effacée
+  après chaque appel (« fast key erasure » de `random.c`).
+- **Fautes de page** (`vm_try_ap_anon_fault`) : anonymes privées et vues
+  `MAP_SHARED` d'objets shm (les pages existent déjà, seule la PTE manque).
+  L'AP attend brièvement `vm_lock` (4096 `pause`) avant de transférer.
+- **`poll` non bloquant** (`native_poll_try_ap`) : une entrée prête ou un
+  délai nul est servi sur l'AP pour les tubes, sockets Unix, IPC, fichiers
+  et console en écriture, sous le verrou des tables de descripteurs. TCP,
+  UDP (net_lock est un mutex), epoll et toute vraie attente vont au BSP.
+- **Attente active avant HLT** (haltpoll) : un CPU inactif tourne 200 µs,
+  interruptions permises, avant `hlt`, comme `cpuidle-haltpoll` sous Linux
+  (`guest_halt_poll_ns`). Dans une VM, réveiller un vCPU arrêté coûte une
+  sortie vers l'hyperviseur. Sous WHPX, un aller-retour pipe+poll entre deux
+  threads passe de 240 à 90 µs (`wake-bench`).
 
 Mesures WHPX (PC d'Alexy, 4 vCPU, jw.org, navigation -> premier affichage) :
 187,6 s avant, 129,3 s après (-31 %) ; `onload` 435,5 s -> 395,4 s. Le BSP
