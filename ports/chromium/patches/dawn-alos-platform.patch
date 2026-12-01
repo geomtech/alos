@@ -1,0 +1,52 @@
+diff --git a/src/dawn/common/Platform.h b/src/dawn/common/Platform.h
+--- a/src/dawn/common/Platform.h
++++ b/src/dawn/common/Platform.h
+@@ -86,6 +86,10 @@
+ #error "Unsupported Apple platform."
+ #endif
+ 
++#elif defined(__ALOS__)
++#define DAWN_PLATFORM_IS_ALOS 1
++#define DAWN_PLATFORM_IS_POSIX 1
++
+ #elif defined(__Fuchsia__)
+ #define DAWN_PLATFORM_IS_FUCHSIA 1
+ #define DAWN_PLATFORM_IS_POSIX 1
+@@ -209,6 +213,10 @@
+ #define DAWN_PLATFORM_IS_WINUWP 0
+ #endif
+ 
++#if !defined(DAWN_PLATFORM_IS_ALOS)
++#define DAWN_PLATFORM_IS_ALOS 0
++#endif
++
+ #if !defined(DAWN_PLATFORM_IS_POSIX)
+ #define DAWN_PLATFORM_IS_POSIX 0
+ #endif
+diff --git a/src/dawn/common/SystemUtils.cpp b/src/dawn/common/SystemUtils.cpp
+--- a/src/dawn/common/SystemUtils.cpp
++++ b/src/dawn/common/SystemUtils.cpp
+@@ -139,6 +139,11 @@ std::optional<std::string> GetExecutablePath() {
+     buffer[size] = '\0';
+     return buffer.data();
+ }
++#elif DAWN_PLATFORM_IS(ALOS)
++std::optional<std::string> GetExecutablePath() {
++    // ALOS does not provide a process executable symlink.
++    return std::nullopt;
++}
+ #elif DAWN_PLATFORM_IS(FUCHSIA)
+ std::optional<std::string> GetExecutablePath() {
+     // UNIMPLEMENTED
+@@ -197,6 +202,11 @@ std::optional<std::string> GetModulePath() {
+     return GetHModulePath(module);
+ #endif
+ }
++#elif DAWN_PLATFORM_IS(ALOS)
++std::optional<std::string> GetModulePath() {
++    // ALOS statically links executables and does not implement dladdr.
++    return std::nullopt;
++}
+ #elif DAWN_PLATFORM_IS(FUCHSIA)
+ std::optional<std::string> GetModulePath() {
+     return {};

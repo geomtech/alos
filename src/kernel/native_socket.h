@@ -7,6 +7,10 @@ int64_t native_socket_call(uint64_t op, uint64_t a, uint64_t b,
 int64_t native_socket_read(open_file_description_t *, void *, uint64_t, int);
 int64_t native_socket_write(open_file_description_t *, const void *, uint64_t, int);
 short native_socket_poll(open_file_description_t *, short);
+int64_t native_udp_read(open_file_description_t *, void *, uint64_t, int);
+int64_t native_udp_write(open_file_description_t *, const void *, uint64_t, int);
+int64_t native_udp_vector(open_file_description_t *, const alos_iovec_t *, int, int write);
+short native_udp_poll(open_file_description_t *, short);
 struct thread;
 void native_socket_thread_cleanup(struct thread *);
 #endif

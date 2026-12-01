@@ -1,0 +1,125 @@
+diff --git a/content/renderer/BUILD.gn b/content/renderer/BUILD.gn
+--- a/content/renderer/BUILD.gn
++++ b/content/renderer/BUILD.gn
+@@ -183,9 +183,13 @@
+     ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
+-    sources += [ "renderer_main_platform_delegate_linux.cc" ]
+-  }
++  if (is_linux || is_chromeos) {
++    sources += [ "renderer_main_platform_delegate_linux.cc" ]
++  }
++
++  if (is_alos) {
++    sources += [ "renderer_main_platform_delegate_alos.cc" ]
++  }
+ 
+   if (is_mac) {
+     sources += [
+diff --git a/media/audio/BUILD.gn b/media/audio/BUILD.gn
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -289,8 +289,8 @@
+     deps += [ "//media/base/android:media_jni_headers" ]
+   }
+ 
+-  if (is_linux || is_chromeos) {
+-    sources += [ "linux/audio_manager_linux.cc" ]
++  if (is_linux || is_chromeos || is_alos) {
++    sources += [ "linux/audio_manager_linux.cc" ]
+   }
+ 
+   if (use_alsa) {
+diff --git a/media/capture/BUILD.gn b/media/capture/BUILD.gn
+--- a/media/capture/BUILD.gn
++++ b/media/capture/BUILD.gn
+@@ -397,8 +397,8 @@
+   sources = []
+   deps = []
+ 
+-  # Establish GPU Channel
+-  if (enable_gpu_channel_media_capture) {
++  # Establish GPU Channel
++  if (enable_gpu_channel_media_capture || is_alos) {
+     sources += [
+       "video/video_capture_gpu_channel_host.cc",
+       "video/video_capture_gpu_channel_host.h",
+diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
+--- a/gpu/ipc/service/BUILD.gn
++++ b/gpu/ipc/service/BUILD.gn
+@@ -137,8 +137,8 @@
+     sources += [ "image_transport_surface_android.cc" ]
+     libs += [ "android" ]
+   }
+-  if (is_linux || is_chromeos) {
+-    sources += [ "image_transport_surface_linux.cc" ]
++  if (is_linux || is_chromeos || is_alos) {
++    sources += [ "image_transport_surface_linux.cc" ]
+   }
+   if (is_chromeos) {
+     sources += [
+diff --git a/services/device/time_zone_monitor/time_zone_monitor.cc b/services/device/time_zone_monitor/time_zone_monitor.cc
+--- a/services/device/time_zone_monitor/time_zone_monitor.cc
++++ b/services/device/time_zone_monitor/time_zone_monitor.cc
+@@ -5,6 +5,8 @@
+ #include "services/device/time_zone_monitor/time_zone_monitor.h"
+ 
+ #include "base/logging.h"
+-#include "base/memory/ptr_util.h"
+-#include "base/trace_event/trace_event.h"
++#include "base/memory/ptr_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/trace_event/trace_event.h"
++#include "build/build_config.h"
+ #include "third_party/icu/source/common/unicode/unistr.h"
+@@ -11,8 +13,16 @@
+ #include "third_party/icu/source/i18n/unicode/timezone.h"
+ 
+-namespace device {
+-
+-TimeZoneMonitor::TimeZoneMonitor()
++namespace device {
++
++#if BUILDFLAG(IS_ALOS)
++std::unique_ptr<TimeZoneMonitor> TimeZoneMonitor::Create(
++    scoped_refptr<base::SequencedTaskRunner> file_task_runner) {
++  // ALOS exposes a fixed UTC system time zone, with no change notifications.
++  return base::WrapUnique(new TimeZoneMonitor);
++}
++#endif
++
++TimeZoneMonitor::TimeZoneMonitor()
+     : timezone_(icu::TimeZone::createDefault()) {}
+ 
+ TimeZoneMonitor::~TimeZoneMonitor() {
+diff --git a/content/renderer/renderer_main_platform_delegate_alos.cc b/content/renderer/renderer_main_platform_delegate_alos.cc
+new file mode 100644
+--- /dev/null
++++ b/content/renderer/renderer_main_platform_delegate_alos.cc
+@@ -0,0 +1,24 @@
++// Copyright 2026 The ALOS Authors
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include "content/renderer/renderer_main_platform_delegate.h"
++
++#include "base/logging.h"
++
++namespace content {
++
++RendererMainPlatformDelegate::RendererMainPlatformDelegate(
++    const MainFunctionParams& parameters) {}
++
++RendererMainPlatformDelegate::~RendererMainPlatformDelegate() = default;
++
++void RendererMainPlatformDelegate::PlatformInitialize() {}
++
++void RendererMainPlatformDelegate::PlatformUninitialize() {}
++
++bool RendererMainPlatformDelegate::EnableSandbox() {
++  LOG(ERROR) << "ALOS has no Chromium renderer sandbox";
++  return false;
++}
++
++}  // namespace content

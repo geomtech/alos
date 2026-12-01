@@ -1,0 +1,17 @@
+diff --git a/ui/gfx/BUILD.gn b/ui/gfx/BUILD.gn
+--- a/ui/gfx/BUILD.gn
++++ b/ui/gfx/BUILD.gn
+@@ -387,6 +387,13 @@
+         "font_fallback_skia_impl.h",
+       ]
+     }
++    if (is_alos) {
++      sources += [
++        "font_fallback_skia.cc",
++        "font_fallback_skia_impl.cc",
++        "font_fallback_skia_impl.h",
++      ]
++    }
+ 
+     sources += [
+       "bidi_line_iterator.cc",

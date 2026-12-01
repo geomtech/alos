@@ -7,5 +7,5 @@
 # Les lignes vides et celles commençant par '#' ou ';' sont ignorées.
 
 echo startup-begin
-pwd
+/bin/gui
 echo startup-end

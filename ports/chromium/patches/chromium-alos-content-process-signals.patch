@@ -1,0 +1,86 @@
+diff --git a/content/app/content_main.cc b/content/app/content_main.cc
+--- a/content/app/content_main.cc
++++ b/content/app/content_main.cc
+@@ -64,8 +64,10 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+-#include <locale.h>
+-#include <signal.h>
++#include <locale.h>
++#if !BUILDFLAG(IS_ALOS)
++#include <signal.h>
++#endif
+ 
+ #include "content/common/shared_file_util.h"
+ #endif
+@@ -89,9 +91,10 @@
+ 
+ namespace {
+ 
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+-
+-// Setup signal-handling state: resanitize most signals, ignore SIGPIPE.
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID) && \
++    !BUILDFLAG(IS_ALOS)
++
++// Setup signal-handling state: resanitize most signals, ignore SIGPIPE.
+ void SetupSignalHandlers() {
+   // Always ignore SIGPIPE.  We check the return value of write().
+   CHECK_NE(SIG_ERR, signal(SIGPIPE, SIG_IGN));
+@@ -118,9 +121,10 @@
+     CHECK_EQ(0, sigaction(signal_to_reset, &sigact, nullptr));
+ }
+ 
+-#endif  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID)
+-
+-bool IsSubprocess() {
++#endif  // BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ANDROID) &&
++        // !BUILDFLAG(IS_ALOS)
++
++bool IsSubprocess() {
+   auto type = base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+       switches::kProcessType);
+   return type == switches::kGpuProcess ||
+@@ -283,9 +287,11 @@
+     // conversions need to go through ICU. Other conversions need to
+     // be locale insensitive so we force the number locale back to the
+     // default, "C", locale.
+-    setlocale(LC_NUMERIC, "C");
+-
+-    SetupSignalHandlers();
++    setlocale(LC_NUMERIC, "C");
++
++#if !BUILDFLAG(IS_ALOS)
++    SetupSignalHandlers();
++#endif
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -142,8 +142,10 @@
+ #endif  // !BUILDFLAG(IS_IOS_TVOS)
+ #endif  // BUILDFLAG(IS_IOS)
+ 
+-#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
+-#include <signal.h>
++#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
++#if !BUILDFLAG(IS_ALOS)
++#include <signal.h>
++#endif
+ 
+ #include "base/file_descriptor_store.h"
+ #include "base/posix/global_descriptors.h"
+@@ -915,8 +917,8 @@
+   // absence has security implications.
+   CHECK(base::allocator::IsAllocatorInitialized());
+ 
+-#if BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
+-  if (!process_type.empty()) {
++#if (BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)) && !BUILDFLAG(IS_ALOS)
++  if (!process_type.empty()) {
+     // When you hit Ctrl-C in a terminal running the browser
+     // process, a SIGINT is delivered to the entire process group.
+     // When debugging the browser process via gdb, gdb catches the

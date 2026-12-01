@@ -1,8 +1,10 @@
 /* src/kernel/kernel.c - ALOS Kernel for x86-64 with Limine */
+#include "../arch/x86_64/apic.h"
 #include "../arch/x86_64/cpu.h"
 #include "../arch/x86_64/gdt.h"
 #include "../arch/x86_64/idt.h"
 #include "../arch/x86_64/io.h"
+#include "../arch/x86_64/smp.h"
 #include "../arch/x86_64/usermode.h"
 #include "../config/config.h"
 #include "../drivers/ata.h"
@@ -22,6 +24,7 @@
 #include "../net/l3/route.h"
 #include "../net/l4/dhcp.h"
 #include "../drivers/virtio_rng.h"
+#include "../drivers/gpu/gpu.h"
 #include "../include/errno.h"
 #include "../net/l4/dns.h"
 #include "../net/l4/tcp.h"
@@ -85,6 +88,11 @@ __attribute__((used, section(".limine_requests"))) static volatile struct
 __attribute__((used, section(".limine_requests"))) static volatile struct
     limine_bootloader_info_request bootloader_info_request = {
         .id = LIMINE_BOOTLOADER_INFO_REQUEST_ID, .revision = 0};
+
+/* ACPI RSDP request (MADT / IOAPIC) */
+__attribute__((used, section(".limine_requests"))) static volatile struct
+    limine_rsdp_request rsdp_request = {.id = LIMINE_RSDP_REQUEST_ID,
+                                        .revision = 0};
 
 /* Global pointers to Limine responses */
 static struct limine_memmap_response *g_memmap = NULL;
@@ -282,6 +290,21 @@ void kmain(void) {
     mmio_init();
 
     /* ============================================ */
+    /* SMP phase 1 : découverte et parking des AP   */
+    /* ============================================ */
+    smp_init();
+
+    /* ============================================ */
+    /* APIC : MADT + IOAPIC + timer LAPIC BSP       */
+    /* ============================================ */
+    void *rsdp_addr = (rsdp_request.response != NULL)
+                          ? rsdp_request.response->address
+                          : NULL;
+    if (apic_init(rsdp_addr) == 0) {
+      apic_start_bsp_timer();
+    }
+
+    /* ============================================ */
     /* PCI Bus Enumeration                          */
     /* ============================================ */
     pci_probe();
@@ -427,6 +450,15 @@ void kmain(void) {
     KLOG_ERROR_HEX("RNG", "Initialization errno: ", (uint32_t)-rng_status);
   }
 
+  /* GPU : registre de pilotes ; sans pilote, repli sur le framebuffer Limine. */
+  int gpu_status = gpu_init();
+  if (!gpu_status) gpu_selftest();
+  else if (gpu_status != -ENOSYS && gpu_status != -ENOTSUP) {
+    KLOG_ERROR_HEX("GPU", "Initialization errno: ", (uint32_t)-gpu_status);
+  } else {
+    KLOG_INFO("GPU", "No GPU driver matched, using the boot framebuffer");
+  }
+
   if (mouse_init() == 0) {
     KLOG_INFO("MOUSE", "PS/2 mouse driver initialized");
   } else {
@@ -472,6 +504,7 @@ void kmain(void) {
   /* Activer la préemption timer une fois le shell initialisé */
   timer_enable_scheduling();
   KLOG_INFO("KERNEL", "Preemption enabled");
+  smp_start_scheduling();
 
   /* ============================================ */
   /* Shell : essayer /bin/sh (userland) en priorité */

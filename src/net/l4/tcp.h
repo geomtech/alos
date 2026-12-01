@@ -16,6 +16,7 @@
 
 /* Receive buffer size per socket */
 #define TCP_RECV_BUFFER_SIZE    4096
+#define TCP_ACTIVE_RECV_SIZE    32768
 
 /* Default TCP window size */
 #define TCP_WINDOW_SIZE         4096
@@ -131,15 +132,31 @@ typedef struct tcp_socket {
     
     /* Receive buffer (circular) */
     uint8_t     recv_buffer[TCP_RECV_BUFFER_SIZE];
+    uint8_t*    active_recv_buffer; /* données suivies du bitmap des octets hors ordre */
     uint16_t    recv_head;      /* Where to write next */
     uint16_t    recv_tail;      /* Where to read next */
-    uint16_t    recv_count;     /* Number of bytes in buffer */
+    uint16_t    recv_count;     /* octets contigus lisibles */
+    uint16_t    recv_pending;   /* octets hors ordre en attente */
+    bool        recv_fin_pending;
+    uint32_t    recv_fin_seq;
+    uint64_t    recv_generation; /* passages à lisible pour epoll edge-triggered */
+    uint64_t    recv_gap_started; /* début de l'attente d'octets manquants */
     
     /* Synchronization (all IRQ-safe wait queues) */
     wait_queue_t state_waitqueue;  /* Signaled when state changes */
     wait_queue_t recv_waitqueue;   /* IRQ-safe wait queue for recv */
     wait_queue_t accept_waitqueue; /* IRQ-safe wait queue for accept (LISTEN sockets) */
 } tcp_socket_t;
+
+static inline uint16_t tcp_recv_capacity(const tcp_socket_t* sock)
+{
+    return sock->active_recv_buffer ? TCP_ACTIVE_RECV_SIZE : TCP_RECV_BUFFER_SIZE;
+}
+
+static inline uint8_t* tcp_recv_storage(tcp_socket_t* sock)
+{
+    return sock->active_recv_buffer ? sock->active_recv_buffer : sock->recv_buffer;
+}
 
 /* Internal socket flags */
 #define TCP_SOCK_AWAITING_ACK   0x01    /* We're waiting for an ACK */
@@ -223,6 +240,12 @@ tcp_socket_t* tcp_socket_create(void);
  * @return 0 si succès, -1 si erreur
  */
 int tcp_bind(tcp_socket_t* sock, uint16_t port);
+
+/**
+ * Lie un socket à un port éphémère libre (49152-65535).
+ * @return 0 si succès, -EINVAL ou -EADDRINUSE sinon
+ */
+int tcp_bind_ephemeral(tcp_socket_t* sock);
 
 /**
  * Demarre une connexion TCP sortante sur un socket CLOSED.

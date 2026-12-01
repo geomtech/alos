@@ -1,0 +1,50 @@
+diff --git a/content/shell/browser/shell.cc b/content/shell/browser/shell.cc
+--- a/content/shell/browser/shell.cc
++++ b/content/shell/browser/shell.cc
+@@ -26,6 +26,9 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_ALOS)
++#include <sys/resource.h>
++#endif
+ #include "components/custom_handlers/protocol_handler.h"
+ #include "components/custom_handlers/protocol_handler_registry.h"
+ #include "components/custom_handlers/simple_protocol_handler_registry_factory.h"
+@@ -252,6 +255,23 @@ void Shell::RenderFrameCreated(RenderFrameHost* frame_host) {
+   }
+ }
+ 
++#if BUILDFLAG(IS_ALOS)
++void Shell::DidFinishLoad(RenderFrameHost* frame, const GURL&) {
++  if (!frame || frame != web_contents()->GetPrimaryMainFrame() ||
++      frame->IsErrorDocument()) {
++    return;
++  }
++  struct rusage usage = {};
++  if (getrusage(RUSAGE_SELF, &usage) != 0) {
++    PLOG(ERROR) << "ALOS content_shell: getrusage failed";
++  } else {
++    VLOG(1) << "ALOS content_shell: load peak resident KiB "
++            << usage.ru_maxrss << " "
++            << frame->GetLastCommittedOrigin().Serialize();
++  }
++}
++#endif
++
+ void Shell::LoadURL(const GURL& url) {
+   LoadURLForFrame(
+       url, std::string(),
+diff --git a/content/shell/browser/shell.h b/content/shell/browser/shell.h
+--- a/content/shell/browser/shell.h
++++ b/content/shell/browser/shell.h
+@@ -226,5 +226,9 @@ class Shell : public WebContentsDelegate, public WebContentsObserver {
+   static gfx::Size AdjustWindowSize(const gfx::Size& initial_size);
+ 
++#if BUILDFLAG(IS_ALOS)
++  void DidFinishLoad(RenderFrameHost* frame, const GURL& validated_url) override;
++#endif
++
+   // Helper method for the two public LoadData methods.
+   void LoadDataWithBaseURLInternal(const GURL& url,
+                                    const std::string& data,

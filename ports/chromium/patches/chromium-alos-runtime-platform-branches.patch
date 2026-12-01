@@ -1,0 +1,120 @@
+diff --git a/base/debug/debugger_posix.cc b/base/debug/debugger_posix.cc
+index 17ff94cccd..3fca670bb3 100644
+--- a/base/debug/debugger_posix.cc
++++ b/base/debug/debugger_posix.cc
+@@ -240,6 +240,16 @@ void VerifyDebugger() {
+ #endif
+ }
+ 
++#elif BUILDFLAG(IS_ALOS)
++
++// ALOS n'expose ni ptrace ni interface de debogueur aux processus : aucun
++// debogueur ne peut etre attache a ce processus.
++bool BeingDebugged() {
++  return false;
++}
++
++void VerifyDebugger() {}
++
+ #else
+ 
+ bool BeingDebugged() {
+diff --git a/base/system/sys_info_posix.cc b/base/system/sys_info_posix.cc
+index 901f2eaba8..89918a1c8e 100644
+--- a/base/system/sys_info_posix.cc
++++ b/base/system/sys_info_posix.cc
+@@ -333,6 +333,10 @@ int SysInfo::NumberOfEfficientProcessorsImpl() {
+   return static_cast<int>(std::count(max_core_frequencies_khz.begin(),
+                                      max_core_frequencies_khz.end(),
+                                      *min_max_core_frequencies_khz_it));
++#elif BUILDFLAG(IS_ALOS)
++  // ALOS ne gere pas de coeurs hybrides : tous les processeurs sont
++  // equivalents, comme un Linux non hybride.
++  return 0;
+ #else
+   NOTIMPLEMENTED();
+   return 0;
+diff --git a/net/base/network_change_notifier.cc b/net/base/network_change_notifier.cc
+index 854171a43c..3dd1091a52 100644
+--- a/net/base/network_change_notifier.cc
++++ b/net/base/network_change_notifier.cc
+@@ -19,6 +19,7 @@
+ #include "base/sequence_checker.h"
+ #include "base/strings/string_util.h"
+ #include "base/synchronization/lock.h"
++#include "base/task/thread_pool.h"
+ #include "base/threading/thread_checker.h"
+ #include "base/timer/timer.h"
+ #include "base/trace_event/trace_event.h"
+@@ -288,6 +289,34 @@ void NetworkChangeNotifier::SetFactory(
+   g_network_change_notifier_factory = factory;
+ }
+ 
++#if BUILDFLAG(IS_ALOS)
++namespace {
++
++// ALOS expose une interface reseau et ne notifie aucun changement de lien ou
++// d'adresse : le type de connexion reste inconnu, comme sans notificateur.
++// Les noms sont resolus par getaddrinfo, adosse au client DNS du noyau ;
++// aucun service de configuration DNS systeme n'est donc surveille.
++class NetworkChangeNotifierAlos : public NetworkChangeNotifier {
++ public:
++  NetworkChangeNotifierAlos()
++      : NetworkChangeNotifier(NetworkChangeCalculatorParams(),
++                              GetDnsConfigNotifier()) {}
++
++ private:
++  static SystemDnsConfigChangeNotifier* GetDnsConfigNotifier() {
++    static base::NoDestructor<SystemDnsConfigChangeNotifier> notifier(
++        base::ThreadPool::CreateSequencedTaskRunner({}), nullptr);
++    return notifier.get();
++  }
++
++  ConnectionType GetCurrentConnectionType() const override {
++    return CONNECTION_UNKNOWN;
++  }
++};
++
++}  // namespace
++#endif  // BUILDFLAG(IS_ALOS)
++
+ // static
+ std::unique_ptr<NetworkChangeNotifier> NetworkChangeNotifier::CreateIfNeeded(
+     NetworkChangeNotifier::ConnectionType initial_type,
+@@ -325,6 +354,8 @@ std::unique_ptr<NetworkChangeNotifier> NetworkChangeNotifier::CreateIfNeeded(
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return std::make_unique<NetworkChangeNotifierFuchsia>(
+       /*require_wlan=*/false);
++#elif BUILDFLAG(IS_ALOS)
++  return std::make_unique<NetworkChangeNotifierAlos>();
+ #else
+   NOTIMPLEMENTED();
+   return nullptr;
+diff --git a/net/cert/ev_root_ca_metadata.h b/net/cert/ev_root_ca_metadata.h
+index 9c029289df..61e5b5c302 100644
+--- a/net/cert/ev_root_ca_metadata.h
++++ b/net/cert/ev_root_ca_metadata.h
+@@ -17,7 +17,7 @@
+ #include "net/cert/x509_certificate.h"
+ 
+ #if BUILDFLAG(USE_NSS_CERTS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || \
+-    BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS)
+ // When not defined, the EVRootCAMetadata singleton is a dumb placeholder
+ // implementation that will fail all EV lookup operations.
+ #define PLATFORM_USES_CHROMIUM_EV_METADATA
+diff --git a/net/socket/tcp_socket_posix.cc b/net/socket/tcp_socket_posix.cc
+index 5aedb12b4b..7b76ee535d 100644
+--- a/net/socket/tcp_socket_posix.cc
++++ b/net/socket/tcp_socket_posix.cc
+@@ -431,7 +431,9 @@ void TCPSocketPosix::SetDefaultOptionsForClient() {
+   // are very high (on the order of seconds). Given the number of
+   // retransmissions required before killing the connection, this can lead to
+   // tens of seconds or even minutes of delay, depending on OS.
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
++// ALOS : la pile TCP native n'a pas de temporisateur keepalive et refuse
++// SO_KEEPALIVE avec ENOPROTOOPT ; ne pas le demander par defaut.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_ALOS)
+   const int kTCPKeepAliveSeconds = 45;
+ 
+   SetTCPKeepAlive(socket_->socket_fd(), true, kTCPKeepAliveSeconds);

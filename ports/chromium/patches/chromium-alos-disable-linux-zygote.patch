@@ -1,0 +1,10 @@
+diff --git a/content/public/common/zygote/features.gni b/content/public/common/zygote/features.gni
+--- a/content/public/common/zygote/features.gni
++++ b/content/public/common/zygote/features.gni
+@@ -2,4 +2,5 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
+-use_zygote = is_posix && !is_android && !is_apple
++# ALOS does not implement the Linux zygote and its sandbox host.
++use_zygote = is_posix && !is_android && !is_apple && !is_alos

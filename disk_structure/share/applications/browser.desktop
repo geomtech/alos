@@ -1,2 +1,3 @@
-Name=ALOS Browser
-Exec=/bin/browser
+Name=Chromium
+Exec=/bin/content_shell
+Args=--single-process --no-sandbox --in-process-gpu --disable-gpu --ozone-platform=alos --enable-logging=stderr --vmodule=shell=1 file:///share/chromium-home.html

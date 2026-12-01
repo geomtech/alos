@@ -1,0 +1,37 @@
+diff --git a/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc b/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc
+--- a/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_constraints_impl.cc
+@@ -31,5 +31,7 @@
+ #include "third_party/blink/renderer/modules/mediastream/media_constraints_impl.h"
+ 
++#include <stdlib.h>
++
+ #include "base/notreached.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/platform/web_string.h"
+@@ -177,8 +179,10 @@ static void ParseOldStyleNames(
+   for (const NameValueStringConstraint& constraint : old_names) {
+     if (constraint.name_ == kMinAspectRatio) {
+-      result.aspect_ratio.SetMin(atof(constraint.value_.Utf8().c_str()));
++      result.aspect_ratio.SetMin(
++          strtod(constraint.value_.Utf8().c_str(), nullptr));
+     } else if (constraint.name_ == kMaxAspectRatio) {
+-      result.aspect_ratio.SetMax(atof(constraint.value_.Utf8().c_str()));
++      result.aspect_ratio.SetMax(
++          strtod(constraint.value_.Utf8().c_str(), nullptr));
+     } else if (constraint.name_ == kMaxWidth) {
+       result.width.SetMax(atoi(constraint.value_.Utf8().c_str()));
+     } else if (constraint.name_ == kMinWidth) {
+@@ -190,8 +194,10 @@ static void ParseOldStyleNames(
+     } else if (constraint.name_ == kMinFrameRate) {
+-      result.frame_rate.SetMin(atof(constraint.value_.Utf8().c_str()));
++      result.frame_rate.SetMin(
++          strtod(constraint.value_.Utf8().c_str(), nullptr));
+     } else if (constraint.name_ == kMaxFrameRate) {
+-      result.frame_rate.SetMax(atof(constraint.value_.Utf8().c_str()));
++      result.frame_rate.SetMax(
++          strtod(constraint.value_.Utf8().c_str(), nullptr));
+     } else if (constraint.name_ == kEchoCancellation) {
+       result.echo_cancellation.SetExactBoolean(ToBoolean(constraint.value_));
+     } else if (constraint.name_ == kMediaStreamSource) {
+       // TODO(hta): This has only a few legal values. Should be

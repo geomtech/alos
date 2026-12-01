@@ -8,6 +8,7 @@
 #include "../fs/pipe.h"
 #include "../mm/kheap.h"
 #include "../net/l4/tcp.h"
+#include "../net/l4/udp_socket.h"
 #include "../net/core/net.h"
 
 int64_t native_vector_io(int fd, const void *vectors, int count, int write) {
@@ -52,6 +53,9 @@ int64_t native_vector_io(int fd, const void *vectors, int count, int write) {
     native_network_resources_register(&held);
     if (d->type == FILE_TYPE_PIPE) {
         result = pipe_transfer_vector(d, iov, count, total, write);
+    } else if (d->type == FILE_TYPE_UDP_SOCKET) {
+        /* Un datagramme par appel : collecte/dispersion sur tous les vecteurs. */
+        result = native_udp_vector(d, iov, count, write);
     } else {
         for (int i = 0; i < count; ++i) {
             if (!iov[i].iov_len) continue;
@@ -93,6 +97,9 @@ int64_t native_ioctl(int fd, uint64_t request, void *argument) {
             net_lock();
             available = d->socket->recv_count;
             net_unlock();
+        } else if (d->type == FILE_TYPE_UDP_SOCKET) {
+            /* Comme Linux : taille du prochain datagramme, 0 si file vide. */
+            available = udp_socket_next_length(d->udp_socket);
         } else goto release;
         result = copy_to_user(argument, &available, sizeof(available)) ? -EFAULT : 0;
     }

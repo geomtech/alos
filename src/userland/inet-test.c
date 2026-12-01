@@ -1,11 +1,20 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 static int failures;
 #define CHECK(x) do { if (!(x)) { printf("inet-test FAIL line %d: %s\n",__LINE__,#x); ++failures; } } while (0)
 int main(int argc, char **argv) {
+    struct in6_addr literal;
+    CHECK(inet_pton(AF_INET6, "::", &literal) == 1);
+    CHECK(!memcmp(&literal, &in6addr_any, sizeof(literal)));
+    CHECK(inet_pton(AF_INET6, "::1", &literal) == 1);
+    CHECK(!memcmp(&literal, &in6addr_loopback, sizeof(literal)));
+    int64_t parsed = 0;
+    CHECK(sscanf("-4294967297", "%" SCNd64, &parsed) == 1);
+    CHECK(parsed == -INT64_C(4294967297));
     const char *valid[] = {"::", "::1", "2001:db8::1", "1:2:3:4:5:6:7:8",
                            "::ffff:192.0.2.1", "1::", "1:2:3:4:5:6:192.0.2.1"};
     const char *invalid[] = {"", ":", "1:", "1::2::3", "12345::", "1:2:3:4:5:6:7",

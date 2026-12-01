@@ -15,6 +15,10 @@ Use QEMU with a host-backed RNG:
 -device virtio-rng-pci,rng=alos_rng,disable-modern=on
 ```
 
+`run.ps1 run` et les actions Chromium de `test-vm.ps1` ajoutent ces
+arguments automatiquement. Sans ce device, les executables proteges par
+stack-protector echouent ferme lors de `__stack_chk_init`.
+
 **Never use `-seed`, deterministic replay, or a fake RNG backend for security.**
 QEMU's guest-random layer can otherwise use GLib's Mersenne Twister or replayed
 bytes instead of fresh cryptographic randomness. These settings are invisible

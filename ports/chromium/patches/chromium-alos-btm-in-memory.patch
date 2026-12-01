@@ -1,0 +1,19 @@
+diff --git a/content/browser/btm/btm_service_impl.cc b/content/browser/btm/btm_service_impl.cc
+--- a/content/browser/btm/btm_service_impl.cc
++++ b/content/browser/btm/btm_service_impl.cc
+@@ -292,11 +292,10 @@
+     : browser_context_(context) {
+   DCHECK(base::FeatureList::IsEnabled(features::kBtm));
+   base::FilePath btm_path = GetBtmFilePath(browser_context_);
+-  // This feature explicitly uses in-memory storage on WebEngine on Fuchsia to
+-  // avoid consuming too much storage space. WebEngine has only 2MB of storage
+-  // for the user data directory.
+-  const bool use_in_memory_db =
+-#if BUILDFLAG(IS_FUCHSIA) && defined(IS_WEB_ENGINE)
++  // WebEngine on Fuchsia has a 2MB profile storage limit. ALOS has no
++  // filesystem locking or shared file mappings for the BTM SQLite WAL.
++  const bool use_in_memory_db =
++#if (BUILDFLAG(IS_FUCHSIA) && defined(IS_WEB_ENGINE)) || BUILDFLAG(IS_ALOS)
+       true;
+ #else
+       browser_context_->IsOffTheRecord();

@@ -5,7 +5,10 @@
 #include "../kernel/klog.h"
 #include "../kernel/process.h"
 #include "../include/memlayout.h"
+#include "../include/errno.h"
+#include "../include/string.h"
 #include "../arch/x86_64/cpu.h"
+#include "../arch/x86_64/smp.h"
 
 /* ========================================
  * Variables globales
@@ -69,42 +72,56 @@ static void free_table(page_entry_t* table)
 }
 
 /**
- * Obtient ou crée une entrée de table.
+ * Obtient ou crée une entrée de table (lock-free, sûr en SMP par CAS atomique).
  * Retourne l'adresse virtuelle de la table suivante.
  */
 static page_entry_t* get_or_create_table(page_entry_t* table, uint64_t index, uint64_t flags)
 {
-    if (table[index] & PAGE_PRESENT) {
-        if (table[index] & PAGE_HUGE) {
+    page_entry_t *slot = &table[index];
+    page_entry_t entry = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (entry & PAGE_PRESENT) {
+        if (entry & PAGE_HUGE) {
             return NULL;
         }
-        /* Table existe déjà - ajouter PAGE_USER si demandé */
-        if (flags & PAGE_USER) {
-            table[index] |= PAGE_USER;
+        /* Table existe déjà - ajouter PAGE_USER atomiquement si demandé */
+        if ((flags & PAGE_USER) && !(entry & PAGE_USER)) {
+            __atomic_fetch_or(slot, PAGE_USER, __ATOMIC_ACQ_REL);
         }
-        uint64_t phys = table[index] & PAGE_FRAME_MASK;
+        uint64_t phys = entry & PAGE_FRAME_MASK;
         return (page_entry_t*)hhdm_phys_to_virt(phys);
     }
-    
+
     /* Créer une nouvelle table */
     page_entry_t* new_table = alloc_table();
     if (new_table == NULL) {
-        /* Limiter le spam de logs */
-        static int alloc_fail_count = 0;
-        if (alloc_fail_count < 3) {
-            KLOG_ERROR("VMM", "get_or_create_table: alloc_table failed!");
-            KLOG_ERROR_HEX("VMM", "  PMM free blocks: ", (uint32_t)pmm_get_free_blocks());
-            alloc_fail_count++;
+        if (smp_this_cpu_id() == 0) {
+            static int alloc_fail_count = 0;
+            if (alloc_fail_count < 3) {
+                KLOG_ERROR("VMM", "get_or_create_table: alloc_table failed!");
+                KLOG_ERROR_HEX("VMM", "  PMM free blocks: ", (uint32_t)pmm_get_free_blocks());
+                alloc_fail_count++;
+            }
         }
         return NULL;
     }
-    
-    /* Ajouter l'entrée */
+
+    /* Publier atomiquement l'entrée ; si un autre CPU gagne la course,
+     * libérer la table redondante et réutiliser la sienne. */
     uint64_t phys = hhdm_virt_to_phys(new_table);
-    table[index] = phys | PAGE_PRESENT | PAGE_RW | (flags & PAGE_USER);
-    
-    KLOG_DEBUG_HEX("VMM", "  Created table at phys=", (uint32_t)phys);
-    
+    page_entry_t desired = phys | PAGE_PRESENT | PAGE_RW | (flags & PAGE_USER);
+    page_entry_t expected = 0;
+    if (!__atomic_compare_exchange_n(slot, &expected, desired, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        free_table(new_table);
+        if (!(expected & PAGE_PRESENT) || (expected & PAGE_HUGE)) {
+            return NULL;
+        }
+        if ((flags & PAGE_USER) && !(expected & PAGE_USER)) {
+            __atomic_fetch_or(slot, PAGE_USER, __ATOMIC_ACQ_REL);
+        }
+        return (page_entry_t*)hhdm_phys_to_virt(expected & PAGE_FRAME_MASK);
+    }
+
     return new_table;
 }
 
@@ -250,6 +267,7 @@ void vmm_unmap_page(uint64_t virt)
     
     /* Invalider le TLB */
     invlpg(virt);
+    smp_tlb_shootdown_remote(current_directory, virt, PAGE_SIZE);
 }
 
 void vmm_unmap_page_in_dir(page_directory_t *dir, uint64_t virt)
@@ -445,6 +463,7 @@ void vmm_set_user_accessible(uint64_t start, uint64_t size)
         
         invlpg(addr);
     }
+    smp_tlb_shootdown_remote(NULL, 0, 0);
 }
 
 void vmm_page_fault_handler(uint64_t error_code, uint64_t fault_addr)
@@ -535,6 +554,8 @@ void vmm_free_directory(page_directory_t* dir)
     if (dir == NULL || dir == &kernel_directory) {
         return;
     }
+    /* Fail-closed : jamais de liberation de tables encore chargees par un AP. */
+    smp_require_dir_unused(dir);
     
     /* Libérer les tables user (indices 0-255) */
     page_entry_t* pml4 = dir->pml4;
@@ -561,9 +582,7 @@ void vmm_free_directory(page_directory_t* dir)
                     for (int l = 0; l < 512; l++) {
                         page_entry_t pte = pt[l];
                         if (pte & PAGE_OWNED) {
-                            void *page =
-                                hhdm_phys_to_virt(pte & PAGE_FRAME_MASK);
-                            pmm_free_block(page);
+                            pmm_page_release(pte & PAGE_FRAME_MASK);
                         }
                     }
                     free_table(pt);
@@ -601,8 +620,29 @@ int vmm_map_page_in_dir(page_directory_t* dir, uint64_t phys, uint64_t virt, uin
     if (pd == NULL) return -1;
     page_entry_t *pt = get_or_create_table(pd, PD_INDEX(virt), flags);
     if (pt == NULL) return -1;
-    pt[PT_INDEX(virt)] = phys | (flags & (0xFFF | PAGE_NX));
+    page_entry_t *slot = &pt[PT_INDEX(virt)];
+    page_entry_t entry = phys | (flags & (0xFFF | PAGE_NX));
+    page_entry_t old = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    page_entry_t desired;
+    do {
+        desired = entry;
+        if (old & PAGE_PRESENT) {
+            /* Remplacer un frame possede/COW le fuirait (ou casserait son
+             * compteur) ; aucun appelant ne le fait : refuser. */
+            if ((old & PAGE_FRAME_MASK) != phys &&
+                (old & (PAGE_OWNED | PAGE_COW))) {
+                KLOG_ERROR("VMM", "Refusing to replace an owned present page");
+                return -1;
+            }
+            /* Meme frame (remappage framebuffer/GPU) : conserver A/D qu'un
+             * autre CPU a pu poser entre la lecture et l'ecriture. */
+            if ((old & PAGE_FRAME_MASK) == phys)
+                desired |= old & (PAGE_ACCESSED | PAGE_DIRTY);
+        }
+    } while (!__atomic_compare_exchange_n(slot, &old, desired, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     invlpg(virt);
+    if (old & PAGE_PRESENT) smp_tlb_shootdown_remote(dir, virt, PAGE_SIZE);
     return 0;
 }
 
@@ -630,6 +670,17 @@ uint64_t vmm_get_page_entry(page_directory_t *dir, uint64_t virt) {
     return pte != NULL ? *pte : 0;
 }
 
+bool vmm_test_and_clear_dirty(page_directory_t *dir, uint64_t virt) {
+    uint64_t next;
+    page_entry_t *pte = page_entry_at(dir, virt, &next);
+    if (pte == NULL || !(*pte & PAGE_DIRTY)) return false;
+    /* Atomique : un AP peut poser A/D en parallele sur la meme PTE. */
+    __atomic_fetch_and(pte, ~(page_entry_t)PAGE_DIRTY, __ATOMIC_SEQ_CST);
+    /* Une entree TLB deja sale ne reposerait pas le bit D dans la PTE. */
+    vmm_tlb_shootdown(dir, PAGE_ALIGN_DOWN(virt), PAGE_SIZE);
+    return true;
+}
+
 static bool table_empty(page_entry_t *table) {
     for (int i = 0; i < ENTRIES_PER_TABLE; i++) {
         if (table[i] != 0) return false;
@@ -637,8 +688,36 @@ static bool table_empty(page_entry_t *table) {
     return true;
 }
 
+#define USER_SPACE_END_FOR_TLB (1ULL << 47)
+#define VMM_DEFER_MAX 64
+
+/* Frames/tables liberes seulement apres le TLB shootdown : un AP peut encore
+ * les atteindre par une entree TLB ou un cache de structures de pagination. */
+struct vmm_deferred {
+    page_directory_t *dir;
+    uint32_t count;
+    uint64_t phys[VMM_DEFER_MAX];
+    bool table[VMM_DEFER_MAX];
+};
+
+static void vmm_deferred_flush(struct vmm_deferred *d) {
+    if (d->count == 0) return;
+    smp_tlb_shootdown_remote(d->dir, 0, USER_SPACE_END_FOR_TLB);
+    for (uint32_t i = 0; i < d->count; i++) {
+        if (d->table[i]) free_table((page_entry_t *)hhdm_phys_to_virt(d->phys[i]));
+        else pmm_page_release(d->phys[i]);
+    }
+    d->count = 0;
+}
+
+static void vmm_deferred_add(struct vmm_deferred *d, uint64_t phys, bool table) {
+    if (d->count == VMM_DEFER_MAX) vmm_deferred_flush(d);
+    d->phys[d->count] = phys;
+    d->table[d->count++] = table;
+}
+
 static void prune_empty_tables(page_directory_t *dir, uint64_t start,
-                                uint64_t end) {
+                                uint64_t end, struct vmm_deferred *d) {
     for (uint64_t i = PML4_INDEX(start); i <= PML4_INDEX(end - 1); i++) {
         page_entry_t *pdpt = get_table(dir->pml4, i);
         if (pdpt == NULL) continue;
@@ -651,17 +730,17 @@ static void prune_empty_tables(page_directory_t *dir, uint64_t start,
                 page_entry_t *pt = get_table(pd, k);
                 if (pt != NULL && table_empty(pt)) {
                     pd[k] = 0;
-                    free_table(pt);
+                    vmm_deferred_add(d, hhdm_virt_to_phys(pt), true);
                 }
             }
             if (table_empty(pd)) {
                 pdpt[j] = 0;
-                free_table(pd);
+                vmm_deferred_add(d, hhdm_virt_to_phys(pd), true);
             }
         }
         if (table_empty(pdpt)) {
             dir->pml4[i] = 0;
-            free_table(pdpt);
+            vmm_deferred_add(d, hhdm_virt_to_phys(pdpt), true);
         }
     }
     if ((read_cr3() & PAGE_FRAME_MASK) == dir->pml4_phys) flush_tlb();
@@ -669,26 +748,51 @@ static void prune_empty_tables(page_directory_t *dir, uint64_t start,
 
 void vmm_update_range(page_directory_t *dir, uint64_t start, uint64_t end,
                       uint64_t flags, bool release) {
+    struct vmm_deferred d;
+    d.dir = dir;
+    d.count = 0;
+    bool changed = false;
     for (uint64_t address = start; address < end;) {
         uint64_t next;
         page_entry_t *pte = page_entry_at(dir, address, &next);
         if (pte != NULL && *pte != 0) {
             uint64_t old = *pte;
             if (release) {
-                *pte = 0;
+                old = __atomic_exchange_n(pte, 0, __ATOMIC_SEQ_CST);
             } else {
-                *pte = (old & ~(PAGE_PRESENT | PAGE_RW | PAGE_NX)) |
-                       (flags & (PAGE_PRESENT | PAGE_RW | PAGE_NX));
+                /* CAS : un AP peut poser A/D entre la lecture et l'ecriture ;
+                 * perdre D ferait manquer l'ecriture a msync/fsync. */
+                uint64_t access = flags & (PAGE_PRESENT | PAGE_RW | PAGE_NX);
+                if (old & PAGE_COW) {
+                    /* Frame partage : l'ecriture reste differee a la rupture. */
+                    if (access & PAGE_RW) access = (access & ~PAGE_RW) | PAGE_COW_RW;
+                }
+                uint64_t replaced = PAGE_PRESENT | PAGE_RW | PAGE_NX;
+                if (old & PAGE_COW) replaced |= PAGE_COW_RW;
+                uint64_t desired;
+                do {
+                    desired = (old & ~replaced) | access;
+                } while (desired != old &&
+                         !__atomic_compare_exchange_n(pte, &old, desired, false,
+                                                       __ATOMIC_SEQ_CST,
+                                                       __ATOMIC_SEQ_CST));
+                if (desired == old) {
+                    address = next;
+                    continue;
+                }
             }
 
             invlpg(address);
+            changed = true;
             if (release && (old & PAGE_OWNED)) {
-                pmm_free_block(hhdm_phys_to_virt(old & PAGE_FRAME_MASK));
+                vmm_deferred_add(&d, old & PAGE_FRAME_MASK, false);
             }
         }
         address = next;
     }
-    if (release && end > start) prune_empty_tables(dir, start, end);
+    if (release && end > start) prune_empty_tables(dir, start, end, &d);
+    if (d.count) vmm_deferred_flush(&d);
+    else if (changed) smp_tlb_shootdown_remote(dir, start, end - start);
 }
 
 uint64_t vmm_resident_pages(page_directory_t *dir, uint64_t start, uint64_t end) {
@@ -717,6 +821,80 @@ uint64_t vmm_first_occupied_end(page_directory_t *dir, uint64_t start,
     return 0;
 }
 
+void vmm_tlb_shootdown(page_directory_t *dir, uint64_t va, uint64_t len)
+{
+    if (len == 0) return;
+    /* AP executant cet espace (IPI) ; sans effet si le SMP est inactif. */
+    smp_tlb_shootdown_remote(dir, va, len);
+    if (dir == NULL || (read_cr3() & PAGE_FRAME_MASK) != dir->pml4_phys) {
+        /* Espace inactif sur ce CPU : sans PCID, le prochain chargement de
+         * CR3 vide ses entrees. */
+        return;
+    }
+    uint64_t start = PAGE_ALIGN_DOWN(va);
+    uint64_t end = va + len < va ? UINT64_MAX : PAGE_ALIGN_UP(va + len);
+    if (end - start > 64 * PAGE_SIZE) {
+        flush_tlb();
+        return;
+    }
+    for (uint64_t page = start; page < end; page += PAGE_SIZE) invlpg(page);
+}
+
+/* Copie une page user detenue dans un frame neuf (repli si le compteur de
+ * partage sature). Retourne l'adresse physique, ou 0 si OOM. */
+static uint64_t copy_owned_frame(uint64_t phys)
+{
+    void *copy = pmm_alloc_block();
+    if (copy == NULL) return 0;
+    memcpy(copy, hhdm_phys_to_virt(phys), PAGE_SIZE);
+    return hhdm_virt_to_phys(copy);
+}
+
+static int cow_break(page_directory_t *dir, uint64_t virt, bool force)
+{
+    uint64_t next;
+    page_entry_t *pte = page_entry_at(dir, PAGE_ALIGN_DOWN(virt), &next);
+    if (pte == NULL) return -EFAULT;
+retry:;
+    uint64_t old = __atomic_load_n(pte, __ATOMIC_ACQUIRE);
+    if (!(old & PAGE_USER) || !(old & PAGE_PRESENT)) return -EFAULT;
+    if (!(old & PAGE_COW)) return (old & PAGE_RW) || force ? 0 : -EFAULT;
+    if (!(old & PAGE_COW_RW) && !force) return -EFAULT;
+
+    uint64_t phys = old & PAGE_FRAME_MASK;
+    /* Dernier detenteur : aucun autre PTE ne peut plus acquerir ce frame. */
+    bool exclusive = pmm_page_exclusive(phys);
+    uint64_t target = phys;
+    if (!exclusive) {
+        target = copy_owned_frame(phys);
+        if (target == 0) return -ENOMEM;
+    }
+    /* CAS : seul le materiel d'un AP peut modifier la PTE en parallele (bit
+     * A, la page etant en lecture seule) ; tout autre changement relance. */
+    for (;;) {
+        uint64_t entry = old & ~(PAGE_COW | PAGE_COW_RW | PAGE_FRAME_MASK);
+        if (old & PAGE_COW_RW) entry |= PAGE_RW;
+        if (!exclusive) entry &= ~(PAGE_DIRTY | PAGE_ACCESSED);
+        uint64_t seen = old;
+        if (__atomic_compare_exchange_n(pte, &old, entry | target, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            break;
+        if ((old ^ seen) & ~(uint64_t)(PAGE_ACCESSED | PAGE_DIRTY)) {
+            if (!exclusive) pmm_page_release(target);
+            goto retry;
+        }
+    }
+    vmm_tlb_shootdown(dir, PAGE_ALIGN_DOWN(virt), PAGE_SIZE);
+    /* Le compteur a pu baisser entre-temps : release libere si dernier. */
+    if (!exclusive) pmm_page_release(phys);
+    return 0;
+}
+
+int vmm_cow_break(page_directory_t *dir, uint64_t virt)
+{
+    return cow_break(dir, virt, false);
+}
+
 page_directory_t* vmm_clone_directory(page_directory_t* src)
 {
     if (src == NULL) {
@@ -728,8 +906,12 @@ page_directory_t* vmm_clone_directory(page_directory_t* src)
         return NULL;
     }
     
-    /* Copier profondément les pages user détenues. Les mappings user externes
-     * (par exemple le framebuffer) restent partagés et sans PAGE_OWNED. */
+    /* Les pages user detenues sont partagees copy-on-write : PAGE_RW est
+     * retire des deux cotes et memorise par PAGE_COW_RW. Les pages PROT_NONE
+     * (frame non present) gardent leur etat d'acces. Les mappings user
+     * externes (SHM, page cache, framebuffer) restent partages sans
+     * PAGE_OWNED, inscriptibles si ils l'etaient. */
+    bool parent_changed = false;
     for (int i = 0; i < 256; i++) {
         if (!(src->pml4[i] & PAGE_PRESENT)) continue;
         page_entry_t *src_pdpt = get_table(src->pml4, i);
@@ -753,50 +935,65 @@ page_directory_t* vmm_clone_directory(page_directory_t* src)
 
                 page_entry_t *src_pt = get_table(src_pd, k);
                 if (src_pt == NULL) continue;
+                page_entry_t *dst_pt = NULL;
                 for (int l = 0; l < 512; l++) {
                     page_entry_t pte = src_pt[l];
                     if (pte == 0 || !(pte & PAGE_USER)) continue;
 
-                    uint64_t virt = ((uint64_t)i << 39) |
-                                    ((uint64_t)j << 30) |
-                                    ((uint64_t)k << 21) |
-                                    ((uint64_t)l << 12);
-                    uint64_t phys = pte & PAGE_FRAME_MASK;
-                    uint64_t flags = pte & (0xFFF | PAGE_NX);
+                    if (dst_pt == NULL) {
+                        uint64_t virt = ((uint64_t)i << 39) |
+                                        ((uint64_t)j << 30) |
+                                        ((uint64_t)k << 21);
+                        page_entry_t *pdpt = get_or_create_table(
+                            dst->pml4, PML4_INDEX(virt), PAGE_USER);
+                        page_entry_t *pd = pdpt ? get_or_create_table(
+                            pdpt, PDPT_INDEX(virt), PAGE_USER) : NULL;
+                        dst_pt = pd ? get_or_create_table(
+                            pd, PD_INDEX(virt), PAGE_USER) : NULL;
+                        if (dst_pt == NULL) goto fail;
+                    }
 
+                    uint64_t entry = pte & ~PAGE_OWNED;
                     if (pte & PAGE_OWNED) {
-                        void *new_page = pmm_alloc_block();
-                        if (new_page == NULL) goto fail;
-                        void *source_page = hhdm_phys_to_virt(phys);
-                        uint8_t *dst_bytes = (uint8_t *)new_page;
-                        uint8_t *src_bytes = (uint8_t *)source_page;
-                        for (uint64_t n = 0; n < PAGE_SIZE; n++) {
-                            dst_bytes[n] = src_bytes[n];
+                        uint64_t phys = pte & PAGE_FRAME_MASK;
+                        if (pmm_page_share(phys)) {
+                            uint64_t shared = pte | PAGE_COW;
+                            if (pte & PAGE_RW) {
+                                shared = (shared & ~PAGE_RW) | PAGE_COW_RW;
+                            }
+                            if (shared != pte) {
+                                /* Un AP du parent peut poser A/D en
+                                 * parallele : ne pas les ecraser. */
+                                __atomic_fetch_or(&src_pt[l], PAGE_COW |
+                                    (pte & PAGE_RW ? PAGE_COW_RW : 0),
+                                    __ATOMIC_SEQ_CST);
+                                __atomic_fetch_and(&src_pt[l],
+                                    ~(page_entry_t)PAGE_RW, __ATOMIC_SEQ_CST);
+                                parent_changed = true;
+                            }
+                            entry = shared;
+                        } else {
+                            uint64_t copy = copy_owned_frame(phys);
+                            if (copy == 0) goto fail;
+                            entry = (pte & ~PAGE_FRAME_MASK) | copy;
                         }
-                        phys = hhdm_virt_to_phys(new_page);
-                        flags |= PAGE_OWNED;
-                    } else {
-                        flags &= ~PAGE_OWNED;
                     }
-
-                    if (vmm_map_page_in_dir(dst, phys, virt, flags) != 0) {
-                        if (flags & PAGE_OWNED) {
-                            pmm_free_block(hhdm_phys_to_virt(phys));
-                        }
-                        goto fail;
-                    }
+                    dst_pt[l] = entry;
                 }
             }
         }
     }
     
+    if (parent_changed) vmm_tlb_shootdown(src, 0, USER_SPACE_END_FOR_TLB);
     return dst;
 
 fail:
+    /* Les frames deja partages sont rendus par vmm_free_directory ; le
+     * parent garde PAGE_COW et redeviendra inscriptible sans copie. */
+    if (parent_changed) vmm_tlb_shootdown(src, 0, USER_SPACE_END_FOR_TLB);
     vmm_free_directory(dst);
     return NULL;
 }
-
 bool vmm_is_mapped_in_dir(page_directory_t* dir, uint64_t virt)
 {
     return vmm_get_phys_addr(dir, virt) != 0;
@@ -815,6 +1012,10 @@ int vmm_copy_to_dir(page_directory_t* dir, uint64_t dst_virt, const void* src, u
     while (remaining > 0) {
         uint64_t page_virt = PAGE_ALIGN_DOWN(current_virt);
         uint64_t offset = current_virt - page_virt;
+        /* Ecriture noyau : copier d'abord une page partagee copy-on-write. */
+        if (cow_break(dir, page_virt, true) == -ENOMEM) {
+            return -1;
+        }
         uint64_t phys = vmm_get_phys_addr(dir, page_virt);
         
         if (phys == 0) {
@@ -852,6 +1053,10 @@ int vmm_memset_in_dir(page_directory_t* dir, uint64_t dst_virt, uint8_t value, u
     while (remaining > 0) {
         uint64_t page_virt = PAGE_ALIGN_DOWN(current_virt);
         uint64_t offset = current_virt - page_virt;
+        /* Ecriture noyau : copier d'abord une page partagee copy-on-write. */
+        if (cow_break(dir, page_virt, true) == -ENOMEM) {
+            return -1;
+        }
         uint64_t phys = vmm_get_phys_addr(dir, page_virt);
         
         KLOG_DEBUG_HEX("VMM", "  page_virt=", (uint32_t)page_virt);

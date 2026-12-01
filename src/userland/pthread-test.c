@@ -119,9 +119,15 @@ int main(void) {
     if (done == 20) break;
     CHECK(!futex_wait(&detached_done, done, 5000) || errno == EAGAIN);
   }
+  /* detached_done precede la sortie noyau du thread : en SMP, la recuperation
+     peut arriver apres un delai borne ; une vraie fuite echoue apres 2 s. */
   struct timespec grace = {0, 20000000};
-  CHECK(!nanosleep(&grace, NULL));
-  CHECK(!vminfo(&after));
+  for (int attempt = 0; attempt < 100; attempt++) {
+    CHECK(!nanosleep(&grace, NULL));
+    CHECK(!vminfo(&after));
+    if (after.physical_free == before.physical_free &&
+        after.virtual_size == before.virtual_size) break;
+  }
   printf("pthread-test: detached physical-delta=%d virtual-delta=%d resident-delta=%d\n",
          (int)(after.physical_free - before.physical_free),
          (int)(after.virtual_size - before.virtual_size),

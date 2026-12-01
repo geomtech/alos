@@ -1,0 +1,222 @@
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -58,8 +58,8 @@
+   }
+ }
+ 
+-# Web test support not built on android, but is everywhere else.
+-support_web_tests = !is_android
++# Web test support is unavailable on Android and ALOS.
++support_web_tests = !is_android && !is_alos
+ 
+ source_set("android_shell_descriptors") {
+   testonly = true
+@@ -85,9 +85,7 @@
+ static_library("content_shell_app") {
+   testonly = true
+   sources = [
+-    "app/shell_crash_reporter_client.cc",
+-    "app/shell_crash_reporter_client.h",
+-    "app/shell_main_delegate.cc",
++    "app/shell_main_delegate.cc",
+     "app/shell_main_delegate.h",
+   ]
+   deps = [
+@@ -104,10 +102,16 @@
+       "//content/web_test:web_test_renderer",
+     ]
+   }
+-  if (!is_fuchsia) {
+-    deps += [
+-      "//components/crash/core/app",
+-      "//components/crash/core/app:test_support",
++  if (!is_alos) {
++    sources += [
++      "app/shell_crash_reporter_client.cc",
++      "app/shell_crash_reporter_client.h",
++    ]
++  }
++  if (!is_fuchsia && !is_alos) {
++    deps += [
++      "//components/crash/core/app",
++      "//components/crash/core/app:test_support",
+     ]
+   }
+   if (is_apple) {
+@@ -377,10 +381,10 @@
+       "browser/fuchsia_view_presenter.h",
+     ]
+     deps += [ "//third_party/fuchsia-sdk/sdk/fidl/fuchsia.element:fuchsia.element_hlcpp" ]
+-  } else {
+-    deps += [
+-      "//components/crash/content/browser",
+-      "//components/crash/core/app",
++  } else if (!is_alos) {
++    deps += [
++      "//components/crash/content/browser",
++      "//components/crash/core/app",
+     ]
+   }
+ 
+diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
+--- a/content/shell/app/shell_main_delegate.cc
++++ b/content/shell/app/shell_main_delegate.cc
+@@ -31,8 +31,7 @@
+ #include "content/public/common/content_switches.h"
+ #include "content/public/common/main_function_params.h"
+ #include "content/public/common/url_constants.h"
+-#include "content/shell/app/shell_crash_reporter_client.h"
+-#include "content/shell/browser/shell_content_browser_client.h"
++#include "content/shell/browser/shell_content_browser_client.h"
+ #include "content/shell/common/shell_content_client.h"
+ #include "content/shell/common/shell_paths.h"
+ #include "content/shell/common/shell_switches.h"
+@@ -42,8 +41,8 @@
+ #include "net/cookies/cookie_monster.h"
+ #include "ui/base/resource/resource_bundle.h"
+ 
+-#if !BUILDFLAG(IS_ANDROID)
+-#include "content/web_test/browser/web_test_browser_main_runner.h"  // nogncheck
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_ALOS)
++#include "content/web_test/browser/web_test_browser_main_runner.h"  // nogncheck
+ #include "content/web_test/browser/web_test_content_browser_client.h"  // nogncheck
+ #include "content/web_test/renderer/web_test_content_renderer_client.h"  // nogncheck
+ #endif
+@@ -55,8 +54,9 @@
+ #include "content/shell/android/shell_descriptors.h"
+ #endif
+ 
+-#if !BUILDFLAG(IS_FUCHSIA)
+-#include "components/crash/core/app/crashpad.h"  // nogncheck
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_ALOS)
++#include "components/crash/core/app/crashpad.h"  // nogncheck
++#include "content/shell/app/shell_crash_reporter_client.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_APPLE)
+@@ -233,9 +233,9 @@
+ 
+   InitLogging(command_line);
+ 
+-#if !BUILDFLAG(IS_ANDROID)
+-  if (switches::IsRunWebTestsSwitchPresent()) {
+-    const bool browser_process =
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_ALOS)
++  if (switches::IsRunWebTestsSwitchPresent()) {
++    const bool browser_process =
+         command_line.GetSwitchValueASCII(switches::kProcessType).empty();
+     if (browser_process) {
+       web_test_runner_ = std::make_unique<WebTestBrowserMainRunner>();
+@@ -279,9 +279,9 @@
+ // Disable platform crash handling and initialize the crash reporter, if
+ // requested.
+ // TODO(crbug.com/40188745): Implement crash reporter integration for Fuchsia.
+-#if !BUILDFLAG(IS_FUCHSIA)
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          switches::kEnableCrashReporter)) {
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_ALOS)
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kEnableCrashReporter)) {
+     std::string process_type =
+         base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+             switches::kProcessType);
+@@ -295,9 +295,9 @@
+ #endif
+     }
+   }
+-#endif  // !BUILDFLAG(IS_FUCHSIA)
+-
+-  crash_reporter::InitializeCrashKeys();
++#endif  // !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_ALOS)
++
++  crash_reporter::InitializeCrashKeys();
+ 
+   InitializeResourceBundle();
+ }
+@@ -312,9 +312,9 @@
+   base::CurrentProcess::GetInstance().SetProcessType(
+       base::CurrentProcessType::PROCESS_BROWSER);
+ 
+-#if !BUILDFLAG(IS_ANDROID)
+-  if (switches::IsRunWebTestsSwitchPresent()) {
+-    // Web tests implement their own BrowserMain() replacement.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_ALOS)
++  if (switches::IsRunWebTestsSwitchPresent()) {
++    // Web tests implement their own BrowserMain() replacement.
+     web_test_runner_->RunBrowserMain(std::move(main_function_params));
+     web_test_runner_.reset();
+     // Returning 0 to indicate that we have replaced BrowserMain() and the
+@@ -460,9 +460,9 @@
+ }
+ 
+ ContentBrowserClient* ShellMainDelegate::CreateContentBrowserClient() {
+-#if !BUILDFLAG(IS_ANDROID)
+-  if (switches::IsRunWebTestsSwitchPresent()) {
+-    browser_client_ = std::make_unique<WebTestContentBrowserClient>();
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_ALOS)
++  if (switches::IsRunWebTestsSwitchPresent()) {
++    browser_client_ = std::make_unique<WebTestContentBrowserClient>();
+     return browser_client_.get();
+   }
+ #endif
+@@ -476,9 +476,9 @@
+ }
+ 
+ ContentRendererClient* ShellMainDelegate::CreateContentRendererClient() {
+-#if !BUILDFLAG(IS_ANDROID)
+-  if (switches::IsRunWebTestsSwitchPresent()) {
+-    renderer_client_ = std::make_unique<WebTestContentRendererClient>();
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_ALOS)
++  if (switches::IsRunWebTestsSwitchPresent()) {
++    renderer_client_ = std::make_unique<WebTestContentRendererClient>();
+     return renderer_client_.get();
+   }
+ #endif
+diff --git a/content/shell/app/shell_main_delegate.h b/content/shell/app/shell_main_delegate.h
+--- a/content/shell/app/shell_main_delegate.h
++++ b/content/shell/app/shell_main_delegate.h
+@@ -20,8 +20,8 @@
+ class ShellContentRendererClient;
+ class ShellContentUtilityClient;
+ 
+-#if !BUILDFLAG(IS_ANDROID)
+-class WebTestBrowserMainRunner;
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_ALOS)
++class WebTestBrowserMainRunner;
+ #endif
+ 
+ class ShellMainDelegate : public ContentMainDelegate {
+@@ -61,8 +61,8 @@
+   // content_browsertests should not set the kRunWebTests command line flag, so
+   // |is_content_browsertests_| and |web_test_runner_| are mututally exclusive.
+   bool is_content_browsertests_;
+-#if !BUILDFLAG(IS_ANDROID)
+-  // Only present when running web tests, which run inside Content Shell.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_ALOS)
++  // Only present when running web tests, which run inside Content Shell.
+   //
+   // Web tests are not browser tests, so |is_content_browsertests_| and
+   // |web_test_runner_| are mututally exclusive.
+diff --git a/content/shell/common/shell_switches.cc b/content/shell/common/shell_switches.cc
+--- a/content/shell/common/shell_switches.cc
++++ b/content/shell/common/shell_switches.cc
+@@ -4,13 +4,18 @@
+ 
+ #include "content/shell/common/shell_switches.h"
+ 
+ #include "base/command_line.h"
++#include "build/build_config.h"
+ 
+ namespace switches {
+ 
+ bool IsRunWebTestsSwitchPresent() {
++#if BUILDFLAG(IS_ALOS)
++  return false;
++#else
+   return base::CommandLine::ForCurrentProcess()->HasSwitch(
+       switches::kRunWebTests);
++#endif
+ }
+ 
+ }  // namespace switches

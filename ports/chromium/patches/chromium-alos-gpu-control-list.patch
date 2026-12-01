@@ -1,0 +1,37 @@
+diff --git a/gpu/config/gpu_control_list.h b/gpu/config/gpu_control_list.h
+--- a/gpu/config/gpu_control_list.h
++++ b/gpu/config/gpu_control_list.h
+@@ -33,9 +33,10 @@
+     kOsChromeOS,
+     kOsAndroid,
+     kOsFuchsia,
+-    kOsIOS,
+-    kOsAny
+-  };
++    kOsIOS,
++    kOsAny,
++    kOsAlos,
++  };
+ 
+   enum OsFilter {
+     // In loading, ignore all entries that belong to other OS.
+diff --git a/gpu/config/gpu_control_list.cc b/gpu/config/gpu_control_list.cc
+--- a/gpu/config/gpu_control_list.cc
++++ b/gpu/config/gpu_control_list.cc
+@@ -847,10 +847,12 @@
+   return kOsLinux;
+ #elif BUILDFLAG(IS_MAC)
+   return kOsMacosx;
+-#elif BUILDFLAG(IS_IOS)
+-  return kOsIOS;
+-#else
+-  return kOsAny;
++#elif BUILDFLAG(IS_IOS)
++  return kOsIOS;
++#elif BUILDFLAG(IS_ALOS)
++  return kOsAlos;
++#else
++  return kOsAny;
+ #endif
+ }
+ 

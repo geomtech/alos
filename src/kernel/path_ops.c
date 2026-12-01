@@ -11,12 +11,9 @@
 #include "../mm/kheap.h"
 
 static int copy_path(char* output, const char* input) {
-  if (!input) return -EFAULT;
-  for (size_t i = 0; i < VFS_MAX_PATH; ++i) {
-    if (copy_from_user(output + i, input + i, 1)) return -EFAULT;
-    if (!output[i]) return i ? 0 : -ENOENT;
-  }
-  return -ENAMETOOLONG;
+  int error = copy_string_from_user(output, input, VFS_MAX_PATH);
+  if (error) return error;
+  return *output ? 0 : -ENOENT;
 }
 
 static int canonicalize(const char* input, char* output) {

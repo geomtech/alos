@@ -21,8 +21,9 @@ static int valid_field(const char *field) {
 }
 
 int main(void) {
-  CHECK(sysconf(_SC_NPROCESSORS_CONF) == 1);
-  CHECK(sysconf(_SC_NPROCESSORS_ONLN) == 1);
+  /* ONLN : CPU executant des threads ; CONF : CPU detectes (>= ONLN). */
+  CHECK(sysconf(_SC_NPROCESSORS_ONLN) >= 1);
+  CHECK(sysconf(_SC_NPROCESSORS_CONF) >= sysconf(_SC_NPROCESSORS_ONLN));
   errno = 0;
   CHECK(sysconf(-1) == -1 && errno == EINVAL);
   CHECK(getpagesize() == 4096 && getpagesize() == sysconf(_SC_PAGESIZE));

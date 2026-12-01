@@ -7,8 +7,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "ui/display/display.h"
-#include "ui/display/util/display_util.h"
-#include "ui/gfx/switches.h"
+#include "ui/ozone/public/ozone_switches.h"
 
 namespace ui {
 
@@ -26,15 +25,17 @@ bool ParseScreenSize(const std::string& text, int* width, int* height) {
 }
 
 gfx::Rect InitialBounds() {
-  int width = kDefaultWidth;
-  int height = kDefaultHeight;
   const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
   if (command_line && command_line->HasSwitch(switches::kOzoneOverrideScreenSize)) {
-    ParseScreenSize(command_line->GetSwitchValueASCII(
-                        switches::kOzoneOverrideScreenSize),
-                    &width, &height);
+    int width;
+    int height;
+    if (ParseScreenSize(command_line->GetSwitchValueASCII(
+                            switches::kOzoneOverrideScreenSize),
+                        &width, &height)) {
+      return gfx::Rect(width, height);
+    }
   }
-  return gfx::Rect(width, height);
+  return gfx::Rect(kDefaultWidth, kDefaultHeight);
 }
 
 }  // namespace
@@ -84,10 +85,6 @@ display::Display AlosScreen::GetDisplayNearestPoint(
 
 display::Display AlosScreen::GetDisplayMatching(
     const gfx::Rect& match_rect) const {
-  if (auto display = display::FindDisplayWithBiggestIntersection(
-          display_list_.displays(), match_rect)) {
-    return *display;
-  }
   return GetPrimaryDisplay();
 }
 

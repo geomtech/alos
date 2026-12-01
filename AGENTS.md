@@ -22,13 +22,14 @@ Implemented surfaces include:
 - Sparse demand-paged mmap regions, memory protections and shared memory.
 - User threads, static ELF TLS, SIMD context preservation, private futexes
   and a basic pthread implementation.
-- VFS/Ext2 read/write, ATA PIO and PCI/MMIO abstractions.
+- VFS/Ext2 read/write, ATA bus-master DMA with PIO fallback and PCI/MMIO abstractions.
 - Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP/DNS, HTTP tools and network drivers.
 - Userland shell, display server, compositor and independent GUI applications.
 
-Do not infer full POSIX compliance or a working Chromium browser from these
-features. See `docs/chromium-port.md` for contracts, limitations and recorded
-milestones; some introductory README checklists are older than the code.
+Do not infer full POSIX compliance or a production-ready browser from these
+features. Experimental Chromium `content_shell` has rendered Google in QEMU
+with a single-process renderer and software graphics. See
+`docs/chromium-port.md` for contracts, limitations and recorded milestones.
 
 ## Repository map
 
@@ -94,8 +95,9 @@ Get-Content .\serial.log -Wait
 
 `run.ps1` uses `alos-runtime`, QEMU/EDK2 under `C:\Program Files\qemu`,
 virtio-net and host TCP port 8080 forwarded to guest port 80. Debug mode adds
-`-s -S` for GDB on port 1234. Its `-smp 2` option does not establish kernel
-SMP support; native regression runs use one CPU.
+`-s -S` for GDB on port 1234. With `-smp 2` the APs run Ring 3 user threads
+(master/slave SMP, see `docs/SMP.md`); native regression runs default to one
+CPU (`test-vm.ps1 -Smp <n>`).
 
 **Data-loss warning:** `run.ps1 build` invokes `make clean iso`. The `iso`
 target depends on `disk.img`; filesystem staging is rebuilt and `disk.img`
@@ -111,7 +113,7 @@ a backup. Prefer the isolated regression runner below when preserving it.
 | `make userland` | Build libc, applications and native tests |
 | `make iso` | Build bootable ISO, disk image and GUI image checks |
 | `make fs_root` | Recreate filesystem staging from template and userland |
-| `make disk.img` | Recreate the 64 MiB Ext2 disk image |
+| `make disk.img` | Recreate the 512 MiB Ext2 disk image |
 | `make verify-gui-staging` | Check the official desktop in staging |
 | `make verify-gui-image` | Check the official desktop inside the disk image |
 | `make run` / `make run-vbox` | Build ISO and start/configure VirtualBox |
@@ -149,14 +151,40 @@ and hosted language mode with `-fno-builtin`; do not import a host CRT/libc.
 
 - `vmm.c` handles page tables; `vm.c` tracks per-process regions and faults.
   Do not describe all user memory as identity-mapped or unprotected.
-- mmap supports sparse anonymous private reservations, private file mappings
-  and SHM/shared anonymous mappings. The mmap arena is `[4 GiB, 64 TiB)`.
+- mmap supports sparse anonymous private reservations, private file mappings,
+  SHM/shared anonymous mappings and `MAP_SHARED` regular Ext2 files. The mmap
+  arena is `[4 GiB, 64 TiB)`.
+- Static ELF `PT_LOAD` segments at least 16 MiB are private demand-paged
+  mappings. Faults read and map up to eight contiguous 4 KiB pages, or up to
+  32 when a fault continues the prior read. Static TLS faults in its source
+  pages before setup. Smaller user images retain the eager loader path.
 - RW/NX permissions are enforced for these regions; RWX is rejected.
   `mprotect` does not yet cover ELF segments or the brk heap.
-- Ordinary file `MAP_SHARED` is unsupported. Shared backing is currently
-  eager and limited to 16 MiB per object; shared `MADV_DONTNEED` is unsupported.
-- There is no COW or swap. Fork copies resident private pages and preserves
-  shared backings; it rejects multithreaded processes. Waitpid still exposes
+- File `MAP_SHARED` uses a per-inode page cache (`src/fs/page_cache.c`) with
+  demand fault-in, zero tail and exit status 135 for new faults beyond EOF.
+  PROT_WRITE needs O_RDWR (EACCES). Short VFS reads fail the fault (status
+  135). msync harvests dirty PTE D bits from every process mapping the range
+  (process-list walk, no reverse map; atomic D-bit clear plus
+  vmm_tlb_shootdown, no PCID); fsync does the same harvest/writeback before the device flush.
+  munmap, exit/exec and last release write back too, clamped to file size
+  (never extends). MAP_PRIVATE faults copy a resident shared-cache page once,
+  then stay private. read/write overlay resident
+  cache pages; truncation zeroes cached tails. Caps: 64 MiB per object, 16384
+  pages globally, no eviction; UP-only locking. SHM/shared anonymous backing
+  is eager, limited to 16 MiB per object, and rejects `MADV_DONTNEED`
+  (shared file mappings accept it and keep cache pages).
+- Fork is copy-on-write: owned private pages (ELF, brk, stack, private mmap)
+  get an atomic per-frame PMM share count and read-only PTEs with software
+  PAGE_COW/PAGE_COW_RW bits; SHM, MAP_SHARED and page-cache mappings stay
+  shared. Write faults (Ring 3 and uaccess/kernel dir writes) reuse the last
+  reference or copy; an OOM copy kills with 139 or fails uaccess as EFAULT.
+  TLB invalidation goes through vmm_tlb_shootdown(): local flush plus an IPI
+  0xF2 to APs whose published CR3 matches, waiting for their ack; freed
+  frames/tables are released only after it. Clone updates parent PTEs with
+  atomic RMW and flushes after the walk. Never call it under
+  g_scheduler_lock.
+  Fork duplicates only the calling thread of a multithreaded process.
+  There is no swap. Waitpid still exposes
   the raw ALOS status rather than a complete POSIX wait encoding.
 - Use checked uaccess helpers for user pointers, including fault-in where
   needed. Keep backing references and cleanup correct across fork/exec/exit.
@@ -170,7 +198,16 @@ and hosted language mode with `-fno-builtin`; do not import a host CRT/libc.
 ### Scheduling and runtime
 
 - Ring 3 threads are preempted; historical Ring 0 sections remain cooperative.
-  SMP is not implemented. Do not assume UP critical sections are SMP-safe.
+  SMP (`docs/SMP.md`) uses IOAPIC + BSP 1000 Hz LAPIC timer when ACPI MADT is
+  present (with PIC 8259 fallback), per-CPU `KERNEL_GS_BASE` state, and
+  `syscall`/`sysretq` (keeping `int 0x80` compatible). APs execute Ring 3 code
+  and non-blocking SMP-safe kernel fast paths (clocks, getpid/gettid,
+  sched_cpu, futex wake / fast EAGAIN, anonymous private mmap/brk, and
+  anonymous private page faults); blocking, I/O, TLB-shootdown, and complex
+  syscalls/exceptions are handed off to the BSP. Kernel cmdline `nosmp` keeps
+  APs parked. PMM, kheap, futex, per-process VM areas, page-table allocation
+  (lock-free CAS), and Ext2's 16 MiB LRU write-back block cache
+  (`src/fs/block_cache.c`, flushed before `ata_flush`) are SMP-safe.
 - Preserve interrupt frame layout, TSS stacks and `iretq` restoration.
   Keep the idle thread out of ordinary run queues and priority boosting.
 - Save/restore per-thread FS/TLS and x87/SSE/AVX state. XSAVE/XRSTOR is used
@@ -208,8 +245,10 @@ and hosted language mode with `-fno-builtin`; do not import a host CRT/libc.
 - sscanf/vsscanf, fgets and getc/putc/ungetc (one-byte pushback consumed by fread)
   exist, without a claim of full POSIX scanning/stdio compliance. Locale
   support is limited to C/POSIX/UTF-8 names and C formats.
-  sysconf(_SC_NPROCESSORS_CONF) returns one for the configured UP kernel,
-  not the host/guest CPUID physical CPU count.
+  sysconf(_SC_NPROCESSORS_ONLN) returns the CPUs scheduling user threads
+  and _SC_NPROCESSORS_CONF the CPUs reported by Limine (SYS_SCHED_CPU 340,
+  also sched_getcpu/sched_setaffinity for pid 0). With `nosmp`, ONLN is one;
+  CONF still reports the detected CPUs.
 - Prefer real blocking waits with correct wake/timeout/exit cleanup over
   polling or success-shaped stubs.
 
@@ -232,14 +271,19 @@ wrappers return raw kernel results or all return `-1`.
 
 ### GUI and shell
 
-`/bin/gui` is `src/userland/desktop_app`, the official userland display
-server. `/bin/gui-test` is the legacy GUI. Do not substitute one for the
-other; keep staging/image checks intact.
+`/bin/gui` is `src/userland/desktop_app`, the only installed userland display
+server. The retired monolithic GUI and `/bin/gui-test` are not built or
+installed.
 
 Only the display owner maps the framebuffer and consumes hardware input.
 Clients use `libgui.a`, SHM ARGB surfaces and bounded native IPC. Keep window
 ownership tied to the connection; client exit must not kill the desktop.
 Native IPC is not Mojo or generic Unix FD passing.
+
+Desktop chrome uses the user-provided GeomTech Sans Regular/Semibold fonts
+under `disk_structure/share/fonts/`, with SIL OFL notices. FreeType hinting
+is disabled; a missing or invalid Regular face falls back to the bitmap font.
+This does not change application or Chromium typography.
 
 Add applications as separate ELF programs with manifests in
 `disk_structure/share/applications/`; launcher `Exec` paths must be absolute
@@ -263,11 +307,15 @@ passing are implemented for the Chromium/Mojo transport path, but named Unix
 sockets and peer credentials are not. A native active TCP connect SYN path
 exists and the socket fleet currently passes under qemu64/max; do not infer
 complete retransmission/timeout coverage from that result. getaddrinfo has an
-IPv4 A-record resolver syscall backed by the native DNS client; it serializes
-the resolver's single outstanding query and uses a wait queue rather than
-userland polling. The optional live-DNS regression passes under qemu64; keep
+IPv4 A-record resolver syscall backed by the native DNS client. Up to 16
+distinct queries can wait concurrently on the BSP. Identical names share a
+transaction and a wait queue, with per-caller deadlines. The previous live-DNS
+regression passed under qemu64. Keep
 external-DNS tests separate from the deterministic fleet and use
-test-vm.ps1 -DnsOnly when the environment permits real DNS. IPv6 and full
+test-vm.ps1 -DnsOnly when the environment permits real DNS. Native AF_INET SOCK_DGRAM sockets (udp-test)
+support bind/connect/AF_UNSPEC, sendto/recvfrom, poll/epoll and blocking
+waits; they are unicast-only (no broadcast/multicast/ICMP errors), with a
+16-datagram receive queue and 1472-byte payloads. IPv6 and full
 socket-option support remain unsupported. Authentication, permissions, sandboxing and ASLR are not complete.
 getentropy uses a trusted host-backed legacy VirtIO RNG,
 blocks with a bounded wait and fails closed when unavailable; native tests
@@ -282,7 +330,8 @@ ALOS/QEMU execution, not merely a host executable test. Documentation-only
 changes do not require rebuilding the OS.
 
 The regression runner builds kernel/userland together, refreshes staging and
-creates a **separate test disk**, preserving the user's `disk.img`. It uses
+creates a **separate test disk**, preserving the user's `disk.img`. It rebuilds
+`fs_root` in place; use an isolated copy when staging must be preserved. It uses
 both `alos-runtime` for compilation and `alos-build` for image creation.
 The latter must provide `sh`, `truncate`, `mkfs.ext2` and `debugfs`; the root
 Dockerfile does not explicitly install e2fsprogs. If this image is missing,
@@ -303,8 +352,14 @@ Faults from deliberately invalid child accesses in mmap-test are expected;
 judge the suite's assertions/completion markers, not the absence of faults.
 
 For GUI changes also exercise the real desktop: launcher click, separate
-application launch, input/focus, resizing and client termination. A successful
-legacy gui-test run is not a desktop regression test.
+application launch, input/focus, resizing and client termination.
+
+With an instrumented `content_shell`, `-ContentShellPath ... -MeasureBoot`
+records host wall-clock milestones in `boot-timings.json`. A first non-empty
+paint is not proof of full page load; the primary document's `onload` is
+reported separately and does not guarantee completion of dynamic resources.
+Polling and serial delivery add timing uncertainty. The report does not
+include Chromium RAM.
 
 Use `KLOG_INFO`, `KLOG_ERROR` and `KLOG_DEBUG` from `src/kernel/klog.h`.
 Inspect `serial.log` or runner artifacts; do not hide failures by disabling
@@ -332,8 +387,13 @@ stat/lstat/fstat exist. fopen/fdopen support r/w/a, update and binary modes;
 fseek/ftell account for byte pushback, but pending wide pushback makes
 ftell/SEEK_CUR unsupported. pread/pwrite preserve the shared cursor and
 ftruncate/ftruncate64 extend sparsely or reclaim blocks on shrink.
-VFS offsets remain 32-bit bounded; advisory F_SETLK/F_GETLK/F_SETLKW
-return ENOTSUP, not a pretend successful lock.
+VFS offsets remain 32-bit bounded. POSIX advisory record locks
+(F_GETLK/F_SETLK/F_SETLKW) are per-process, keyed by mount+inode, released
+on any close of that inode and on exit, not inherited by fork; F_SETLKW
+blocks with EINTR on termination and EDEADLK on wait cycles. flock is
+bound to the open file description and independent of fcntl locks.
+Regular files only; no OFD locks, lockf or mandatory locking; tables are
+bounded (ENOLCK). See docs/chromium-port.md and lock-test.
 O_CREAT/O_EXCL/O_TRUNC/O_SYNC and fsync are implemented with Ext2 writes
 and ATA cache flush. Anonymous pipes block and report EPIPE without SIGPIPE.
 Temporary files/directories use exclusive PID/counter names, not random
@@ -341,14 +401,12 @@ names. access supports F_OK only; path-at APIs, full permission enforcement
 and symlink following are unsupported. Process environment inheritance/
 mutation and uname have native coverage; _exit remains thread-only, so
 process-group termination tests explicitly use SYS_EXIT_GROUP.
-Earlier
-passes without localization remain a separate baseline. This is not a browser port.
-The experimental Chromium 140.0.7339.80 patch introduces `OS_ALOS`/`is_alos`
-and GN toolchain wiring. GN generates a graph and Ninja compiles real
-`//base`/dependency objects, but the complete target has not been built,
-linked or executed; Chromium `//base`, Blink and V8 are not established
-working ALOS targets.
-Do not claim working Ozone, Mojo or rendered Chromium content without evidence.
+Earlier passes without localization remain a separate baseline.
+Experimental Chromium 140.0.7339.80 `content_shell` has been built and has
+rendered Google on the ALOS desktop in QEMU. This observed configuration uses
+Ozone ALOS software rendering, a single-process renderer and no sandbox;
+targeted Base and Mojo smokes do not establish complete browser, Blink, V8 or
+Mojo support. Do not extrapolate to general site compatibility or security.
 
 ```powershell
 .\ports\chromium\scripts\build-libcxx.ps1 -LLVMDirectory C:\external\llvm-project -OutputDirectory C:\external\alos-libcxx-build
@@ -371,4 +429,4 @@ musl routines require their MIT notices (`ports/chromium/MUSL-LICENSE` and
 - OSDev Wiki, Intel x86-64 manuals, Limine protocol and Ext2 specification:
   background references; verify behavior against the implementation.
 
-Last updated: 2026-09-30.
+Last updated: 2026-11-25.

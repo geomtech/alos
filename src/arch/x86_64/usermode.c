@@ -4,22 +4,14 @@
 #include "cpu.h"
 #include "../../kernel/klog.h"
 
-/* Kernel stack for syscalls (separate from interrupt stack) */
-static uint8_t syscall_stack[16384] __attribute__((aligned(16)));
-
 /**
  * Initialize user mode support.
  * Sets up TSS and SYSCALL/SYSRET mechanism.
  */
 void init_usermode(void)
 {
-    /* Set up SYSCALL kernel stack */
-    uint64_t syscall_rsp = (uint64_t)&syscall_stack[sizeof(syscall_stack)];
-    syscall_set_kernel_stack(syscall_rsp);
-    
-    /* Initialize SYSCALL/SYSRET MSRs */
+    /* SYSCALL/SYSRET utilise la pile noyau par thread (TSS.RSP0 / cpus[0].syscall_kernel_rsp). */
     syscall_init_msr();
-    
+
     KLOG_INFO("USERMODE", "User mode support initialized");
-    KLOG_INFO_HEX("USERMODE", "SYSCALL stack: ", syscall_rsp);
 }

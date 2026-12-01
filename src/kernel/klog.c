@@ -382,6 +382,12 @@ void klog(klog_level_t level, const char* module, const char* msg)
     do_log(level, module, msg, NULL);
 }
 
+void klog_text(klog_level_t level, const char* module, const char* msg,
+               const char* suffix)
+{
+    do_log(level, module, msg, suffix);
+}
+
 void klog_dec(klog_level_t level, const char* module, const char* msg, uint32_t value)
 {
     char suffix[16];

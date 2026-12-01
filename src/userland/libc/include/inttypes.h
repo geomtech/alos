@@ -28,6 +28,9 @@
 #define PRIu64 "lu"
 #define PRIx64 "lx"
 #define PRIX64 "lX"
+
+#define SCNd64 "ld"
+
 #define PRIdMAX PRId64
 #define PRIiMAX PRIi64
 #define PRIoMAX PRIo64

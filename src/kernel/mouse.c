@@ -66,55 +66,68 @@ static uint8_t g_mouse_id = 0;
  */
 
 /* Attend que le buffer d'entrée soit vide (prêt à recevoir une commande) */
-static void ps2_wait_input(void) {
+static bool ps2_wait_input(void) {
   int timeout = 100000;
   while ((inb(PS2_STATUS_PORT) & PS2_STATUS_INPUT) && timeout > 0) {
     timeout--;
   }
+  return timeout > 0;
 }
 
 /* Attend que des données soient disponibles en sortie */
-static void ps2_wait_output(void) {
+static bool ps2_wait_output(void) {
   int timeout = 100000;
   while (!(inb(PS2_STATUS_PORT) & PS2_STATUS_OUTPUT) && timeout > 0) {
     timeout--;
   }
+  return timeout > 0;
 }
 
 /* Envoie une commande au contrôleur 8042 */
-static void ps2_send_command(uint8_t cmd) {
-  ps2_wait_input();
+static bool ps2_send_command(uint8_t cmd) {
+  if (!ps2_wait_input()) return false;
   outb(PS2_COMMAND_PORT, cmd);
+  return true;
 }
 
 /* Envoie des données au port de données */
-static void ps2_send_data(uint8_t data) {
-  ps2_wait_input();
+static bool ps2_send_data(uint8_t data) {
+  if (!ps2_wait_input()) return false;
   outb(PS2_DATA_PORT, data);
+  return true;
 }
 
 /* Lit des données du port de données */
-static uint8_t ps2_read_data(void) {
-  ps2_wait_output();
+static int ps2_read_data(void) {
+  if (!ps2_wait_output()) return -1;
   return inb(PS2_DATA_PORT);
 }
 
+static int ps2_read_mouse_data(void) {
+  int timeout = 100000;
+  while (timeout-- > 0) {
+    uint8_t status = inb(PS2_STATUS_PORT);
+    /* L'IRQ clavier doit rester libre de consommer ses propres octets. */
+    if ((status & (PS2_STATUS_OUTPUT | PS2_STATUS_MOUSE)) ==
+        (PS2_STATUS_OUTPUT | PS2_STATUS_MOUSE))
+      return inb(PS2_DATA_PORT);
+  }
+  return -1;
+}
+
 /* Envoie une commande à la souris (via le contrôleur) */
-static uint8_t mouse_send_command(uint8_t cmd) {
-  ps2_send_command(PS2_CMD_WRITE_MOUSE);
-  ps2_send_data(cmd);
-  return ps2_read_data(); /* Attend l'ACK */
+static int mouse_send_command(uint8_t cmd) {
+  if (!ps2_send_command(PS2_CMD_WRITE_MOUSE) || !ps2_send_data(cmd)) return -1;
+  return ps2_read_mouse_data(); /* Attend l'ACK */
 }
 
 /* Envoie une commande avec un argument à la souris */
-static uint8_t mouse_send_command_arg(uint8_t cmd, uint8_t arg) {
-  uint8_t ack = mouse_send_command(cmd);
+static int mouse_send_command_arg(uint8_t cmd, uint8_t arg) {
+  int ack = mouse_send_command(cmd);
   if (ack != MOUSE_ACK)
     return ack;
 
-  ps2_send_command(PS2_CMD_WRITE_MOUSE);
-  ps2_send_data(arg);
-  return ps2_read_data();
+  return mouse_send_command(arg);
 }
 
 /* ============================================================================
@@ -123,24 +136,28 @@ static uint8_t mouse_send_command_arg(uint8_t cmd, uint8_t arg) {
  */
 
 /* Tente d'activer le mode souris à molette (ID = 3) */
-static bool mouse_enable_scroll_wheel(void) {
+static int mouse_enable_scroll_wheel(void) {
   /* Séquence magique pour activer la molette :
    * Set sample rate 200, puis 100, puis 80 */
-  mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 200);
-  mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 100);
-  mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 80);
+  if (mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 200) != MOUSE_ACK ||
+      mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 100) != MOUSE_ACK ||
+      mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 80) != MOUSE_ACK)
+    return -1;
 
   /* Demande l'ID de la souris */
-  mouse_send_command(MOUSE_CMD_GET_ID);
-  uint8_t id = ps2_read_data();
+  if (mouse_send_command(MOUSE_CMD_GET_ID) != MOUSE_ACK) return -1;
+  int id = ps2_read_mouse_data();
+  if (id < 0) return -1;
 
   if (id == 3) {
     g_mouse_id = 3;
     g_packet_size = 4;
-    return true;
+    return 1;
   }
 
-  return false;
+  if (id == 0) return 0;
+  KLOG_ERROR_HEX("MOUSE", "Unsupported mouse ID: ", (uint32_t)id);
+  return -1;
 }
 
 /* ============================================================================
@@ -297,6 +314,9 @@ int mouse_init(void) {
   KLOG_INFO("MOUSE", "Initializing PS/2 mouse driver...");
 
   /* Réinitialise l'état (position sera définie par mouse_set_position) */
+  g_initialized = false;
+  g_mouse_id = 0;
+  g_packet_size = 3;
   g_mouse_state.x = 0;
   g_mouse_state.y = 0;
   g_mouse_state.dx = 0;
@@ -306,55 +326,75 @@ int mouse_init(void) {
   g_mouse_state.buttons_changed = 0;
   g_packet_index = 0;
 
-  /* Active le port auxiliaire (souris) */
-  ps2_send_command(PS2_CMD_ENABLE_MOUSE);
-
-  /* Lit la configuration actuelle */
-  ps2_send_command(PS2_CMD_READ_CONFIG);
-  uint8_t config = ps2_read_data();
-
-  /* Active l'IRQ12 (bit 1) et désactive le clock disable (bit 5) */
-  config |= 0x02;  /* Enable IRQ12 */
-  config &= ~0x20; /* Enable mouse clock */
-
-  ps2_send_command(PS2_CMD_WRITE_CONFIG);
-  ps2_send_data(config);
+  /* L'IRQ clavier peut consommer la réponse de configuration du contrôleur.
+   * Les ACK souris restent ensuite disponibles tant que l'IRQ12 est masquée. */
+  uint64_t flags;
+  __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
+  int config = -1;
+  if (ps2_send_command(PS2_CMD_ENABLE_MOUSE) &&
+      ps2_send_command(PS2_CMD_READ_CONFIG))
+    config = ps2_read_data();
+  bool configured = false;
+  if (config >= 0) {
+    config &= ~(0x02 | 0x20);
+    configured = ps2_send_command(PS2_CMD_WRITE_CONFIG) &&
+                 ps2_send_data((uint8_t)config);
+  }
+  __asm__ volatile("pushq %0; popfq" : : "r"(flags) : "memory", "cc");
+  if (!configured) {
+    KLOG_ERROR("MOUSE", "8042 configuration failed or timed out");
+    return -1;
+  }
 
   /* Reset la souris */
-  uint8_t ack = mouse_send_command(MOUSE_CMD_RESET);
-  if (ack == MOUSE_ACK) {
-    /* Attend le self-test (0xAA) et l'ID (0x00) */
-    ps2_read_data(); /* 0xAA */
-    ps2_read_data(); /* 0x00 */
+  if (mouse_send_command(MOUSE_CMD_RESET) != MOUSE_ACK ||
+      ps2_read_mouse_data() != 0xAA || ps2_read_mouse_data() < 0) {
+    KLOG_ERROR("MOUSE", "Mouse reset or self-test failed");
+    return -1;
   }
 
   /* Configure les paramètres par défaut */
-  mouse_send_command(MOUSE_CMD_SET_DEFAULTS);
+  if (mouse_send_command(MOUSE_CMD_SET_DEFAULTS) != MOUSE_ACK) {
+    KLOG_ERROR("MOUSE", "Failed to set mouse defaults");
+    return -1;
+  }
 
   /* Tente d'activer la molette */
-  if (mouse_enable_scroll_wheel()) {
+  int wheel = mouse_enable_scroll_wheel();
+  if (wheel < 0) {
+    KLOG_ERROR("MOUSE", "Mouse identification failed");
+    return -1;
+  } else if (wheel) {
     KLOG_INFO("MOUSE", "Scroll wheel detected (ID=3)");
   } else {
     KLOG_INFO("MOUSE", "Standard mouse (ID=0)");
-    g_mouse_id = 0;
-    g_packet_size = 3;
   }
 
   /* Configure le sample rate (100 samples/sec) */
-  mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 100);
-
-  /* Configure la résolution (8 counts/mm) */
-  mouse_send_command_arg(MOUSE_CMD_SET_RESOLUTION, 3);
+  /* Configure aussi la résolution (8 counts/mm). */
+  if (mouse_send_command_arg(MOUSE_CMD_SET_SAMPLE, 100) != MOUSE_ACK ||
+      mouse_send_command_arg(MOUSE_CMD_SET_RESOLUTION, 3) != MOUSE_ACK) {
+    KLOG_ERROR("MOUSE", "Failed to configure mouse rate or resolution");
+    return -1;
+  }
 
   /* Active la souris */
-  ack = mouse_send_command(MOUSE_CMD_ENABLE);
-  if (ack != MOUSE_ACK) {
+  if (mouse_send_command(MOUSE_CMD_ENABLE) != MOUSE_ACK) {
     KLOG_ERROR("MOUSE", "Failed to enable mouse");
     return -1;
   }
 
+  __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
   g_initialized = true;
   g_enabled = true;
+  configured = ps2_send_command(PS2_CMD_WRITE_CONFIG) &&
+               ps2_send_data((uint8_t)(config | 0x02));
+  if (!configured) g_initialized = false;
+  __asm__ volatile("pushq %0; popfq" : : "r"(flags) : "memory", "cc");
+  if (!configured) {
+    KLOG_ERROR("MOUSE", "Failed to enable mouse IRQ");
+    return -1;
+  }
 
   KLOG_INFO("MOUSE", "PS/2 mouse initialized successfully");
 

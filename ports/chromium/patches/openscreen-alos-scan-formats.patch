@@ -1,0 +1,32 @@
+diff --git a/platform/base/ip_address.cc b/platform/base/ip_address.cc
+--- a/platform/base/ip_address.cc
++++ b/platform/base/ip_address.cc
+@@ -7,7 +7,11 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cctype>
+-#include <cinttypes>
++#include <cinttypes>
++
++#if defined(__ALOS__) && !defined(SCNx16)
++#define SCNx16 "hx"
++#endif
+ #include <cstdio>
+ #include <cstring>
+ #include <iomanip>
+diff --git a/cast/streaming/public/offer_messages.cc b/cast/streaming/public/offer_messages.cc
+--- a/cast/streaming/public/offer_messages.cc
++++ b/cast/streaming/public/offer_messages.cc
+@@ -4,7 +4,11 @@
+ 
+ #include "cast/streaming/public/offer_messages.h"
+ 
+-#include <inttypes.h>
++#include <inttypes.h>
++
++#if defined(__ALOS__) && !defined(SCNx64)
++#define SCNx64 "lx"
++#endif
+ 
+ #include <algorithm>
+ #include <limits>

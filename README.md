@@ -13,10 +13,10 @@ The current priority is to keep the x86-64 scheduler, Ring 0/Ring 3 transitions,
 Next major milestones:
 1. Continue the Chromium/C++ runtime bootstrap and upstream build integration
 2. Complete missing POSIX services: signals, active socket APIs and broader event multiplexing
-3. Copy-on-Write and coherent shared file mappings
+3. Harden asymmetric SMP and Copy-on-Write under concurrent workloads
 4. AHCI/SATA DMA, then NVMe
 
-**Chromium is not yet runnable on ALOS.** The experimental Chromium 140.0.7339.80 `base:base` target compiles with zero failed actions and produces a verified 399-member archive. The nine ALOS Base smoke executables also build cleanly as `alos_native:all` and pass under ALOS on QEMU `qemu64` and `max`: time, atomic copy, file comparison, raw stack diagnostics, native processes, native thread priorities, mapped ELF metadata, unavailable shared purge and the native task/FD event loop. The default-ipcz `alos_mojo:mojo_ipcz_smoke` target links successfully and its parent/child invitation, message exchange and shared-buffer handle transfer have passed under ALOS. Native `epoll` plus DNS/getaddrinfo regressions now pass in the qemu64/max fleet. This is still not a working Chromium browser, Blink, V8 or Ozone port, and broader Mojo/browser coverage remains incomplete. Target LLVM 18.1.8 `libc++`/`libc++abi` archives build with localization, Unicode and wide-character support. See [the detailed port status](docs/chromium-port.md) for exact runtime results and limitations.
+An experimental Chromium 140.0.7339.80 `content_shell` displays Google on the ALOS desktop in QEMU. It uses a single-process renderer, software graphics and no sandbox; it is not a complete or production-ready browser port. Base, Mojo and native runtime smoke tests cover only selected features. See [the detailed port status](docs/chromium-port.md) for observed results and limitations.
 
 ## Features implemented and future plans
 
@@ -32,19 +32,19 @@ The opt-in `-MojoBindings` bootstrap now also generates, builds and executes a t
 - [x] Kernel Logging System (file-based, /system/logs)
 - [x] System logs
 - [ ] ACPI Support (power management, shutdown/reboot)
-- [ ] SMP/Multi-core support
-- [ ] APIC/x2APIC (Advanced interrupt handling)
+- [x] Experimental asymmetric SMP: parallel user threads, kernel services serialized on the BSP
+- [x] Local APIC/x2APIC for SMP (no IOAPIC)
 - [ ] Kernel modules loading (dynamic drivers)
 
 ### Memory Management
 - [x] Per-process page tables and VM region management
 - [x] Sparse demand paging for mmap regions
 - [x] mincore residency queries and managed-RAM/free-memory reporting
-- [ ] Copy-on-Write (COW)
+- [x] Copy-on-Write (COW) for private forked pages
 - [x] Anonymous mmap and private file mappings
 - [x] mmap protections, munmap and private MADV_DONTNEED
 - [x] Shared memory objects and shared anonymous mappings
-- [ ] Coherent shared mappings of ordinary files
+- [x] Shared mappings of ordinary Ext2 files (per-inode page cache, msync/munmap/exit writeback)
 - [ ] Swap support
 
 ### Process & Scheduling
@@ -71,7 +71,7 @@ The opt-in `-MojoBindings` bootstrap now also generates, builds and executes a t
 
 ### Storage & File Systems
 - [x] PCI Enumeration
-- [x] ATA/IDE Driver (PIO)
+- [x] ATA/IDE driver (bus-master DMA with PIO fallback)
 - [x] VFS Layer
 - [x] Ext2 Read Support
 - [x] Ext2 Write Support
@@ -80,7 +80,7 @@ The opt-in `-MojoBindings` bootstrap now also generates, builds and executes a t
 - [ ] NVMe driver
 - [ ] FAT32 support
 - [ ] ISO9660 (CD-ROM filesystem)
-- [ ] File locking mechanisms
+- [x] Advisory record locks and flock for regular files
 - [ ] Inotify/fsnotify (file change notifications)
 - [ ] RAID support (software)
 
@@ -200,14 +200,14 @@ The opt-in `-MojoBindings` bootstrap now also generates, builds and executes a t
 
 ALOS remains an educational OS, not a production-secure or fully POSIX-compatible system:
 
-- Fork rejects multithreaded processes and copies resident private pages rather than using COW. Waitpid returns the raw ALOS status.
-- Demand paging and mprotect apply to managed mmap regions; mprotect does not yet cover ELF segments or the brk heap. Shared file mappings, swap and COW are not implemented.
-- Shared anonymous/SHM backing is currently eager and limited to 16 MiB per object. Shared MADV_DONTNEED is unsupported.
-- Ring 3 threads are preempted, but historical Ring 0 sections remain cooperative. SMP is not implemented, even when a launch script configures multiple virtual CPUs.
+- Fork shares private resident pages using COW and duplicates only the calling thread of a multithreaded process. Waitpid returns the raw ALOS status.
+- Demand paging and mprotect apply to managed mmap regions; mprotect does not yet cover ELF segments or the brk heap. Swap is not implemented.
+- Shared file mappings use a non-evicting per-inode page cache (64 MiB per object, 16384 pages total); msync and fsync write pages dirtied by processes mapping the file. Shared anonymous/SHM backing is currently eager and limited to 16 MiB per object, and rejects MADV_DONTNEED.
+- Ring 3 threads can run in parallel on secondary CPUs, but kernel services and historical cooperative Ring 0 sections remain serialized on the BSP. This is not a fully reentrant SMP kernel; see [SMP details](docs/SMP.md).
 - TLS is static only. Reader/writer locks allow concurrent readers and exclusive writers with blocking waits, reader preference and no FIFO guarantee; rwlock attributes, timed locks and process-shared operation are unsupported. Pthread creation supports stack-size/detach attributes and native stack queries, but not caller-supplied stacks or the full attribute API. Cancellation and barriers remain incomplete.
 - CLOCK_BOOTTIME, CLOCK_MONOTONIC_RAW and CLOCK_MONOTONIC_COARSE currently share millisecond-resolution monotonic kernel uptime: suspend/resume and NTP adjustment are not implemented. CLOCK_THREAD_CPUTIME_ID measures the current thread's PIT-accounted CPU time, not uptime; CLOCK_REALTIME_COARSE uses real wall time at millisecond resolution. gettimeofday returns realtime and, when requested, zero UTC timezone fields. Calendar APIs, including localtime and mktime, support UTC only, not configurable local timezones.
 - The libc has sscanf/vsscanf, getc/putc and one-byte ungetc pushback, plus limited C/POSIX/UTF-8 locale APIs; these additions do not establish full POSIX stdio or locale compliance.
-- Wide formatting and UTF-8 wide stream I/O support console and writable file descriptors, without general stream orientation/fwide. Native FD/metadata APIs, file creation/sync, pread/pwrite, ftruncate, fopen/fdopen and fseek/ftell are implemented. VFS offsets remain limited to 32 bits; advisory locks, path-at APIs and full permission enforcement remain unsupported. Pending wide pushback makes ftell/SEEK_CUR unsupported.
+- Wide formatting and UTF-8 wide stream I/O support console and writable file descriptors, without general stream orientation/fwide. Native FD/metadata APIs, file creation/sync, pread/pwrite, ftruncate, fopen/fdopen and fseek/ftell are implemented. VFS offsets remain limited to 32 bits. POSIX fcntl record locks and flock are implemented as advisory locks on regular files (no OFD locks or lockf); path-at APIs and full permission enforcement remain unsupported. Pending wide pushback makes ftell/SEEK_CUR unsupported.
 - Passive IPv4 sockets and poll have native coverage. Unnamed AF_UNIX stream pairs, SCM_RIGHTS descriptor passing and poll integration are implemented and exercised by native tests. A native active-connect SYN path exists; the socket/network fleet now passes under qemu64 and max, while retransmission/timeout behavior remains limited. getaddrinfo has a serialized kernel-backed IPv4 DNS A-record path with a bounded wait and one ARP-oriented retry, and its live-DNS regression passes under qemu64. Named Unix sockets, peer credentials, IPv6 and full socket-option support remain absent. Anonymous pipes return EPIPE without SIGPIPE; access supports only F_OK.
 - The original named ALOS IPC remains distinct from Unix sockets. Mojo/ipcz now has a focused parent/child smoke over the Unix-socket/SCM_RIGHTS path, but general Mojo coverage and browser process integration are not established. Full POSIX signal and event-wait coverage remain incomplete.
 - Authentication, file permissions, sandboxing, ASLR and cryptographic entropy are not complete. Older libc wrappers do not all use uniform POSIX errno conventions.
@@ -242,7 +242,7 @@ src/
 │   ├── libc/          # Native libc, CRT and syscall wrappers
 │   ├── desktop/       # Official desktop, window manager and compositor
 │   ├── libgui/        # Client GUI library
-│   ├── gui/           # Legacy GUI, rendering helpers, fonts and FreeType
+│   ├── gui/           # Shared rendering helpers, fonts and FreeType
 │   └── *-test.c/cc    # Native regression programs
 └── include/           # Shared kernel headers, Limine and ELF definitions
 
@@ -253,9 +253,10 @@ docs/                  # GUI/API, drivers, MMIO and Chromium port documentation
 
 ## Architecture Overview
 
-The official GUI is a userland display server: `/bin/gui` is built from `src/userland/desktop/`. Independent ELF applications use `libgui.a`, native IPC and shared ARGB surfaces. Only the display owner accesses the framebuffer and hardware input. `/bin/gui-test` is the legacy GUI, not the official desktop.
+The official GUI is a userland display server: `/bin/gui` is built from `src/userland/desktop/`. Independent ELF applications use `libgui.a`, native IPC and shared ARGB surfaces. Only the display owner accesses the framebuffer and hardware input.
 
-The launcher reads `/share/applications/*.desktop` manifests. See [desktop architecture](docs/GUI.md) and [the client API](docs/GUI-API.md) for application integration.
+The launcher reads `/share/applications/*.desktop` manifests. The browser
+entry launches Chromium `content_shell` directly. See [desktop architecture](docs/GUI.md) and [the client API](docs/GUI-API.md) for application integration.
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -308,7 +309,7 @@ Get-Content .\serial.log -Wait
 
 `run.ps1` expects QEMU under `C:\Program Files\qemu` and uses the bundled `share\edk2-x86_64-code.fd` firmware. Adjust these paths in the script for a different installation. No native Windows cross-toolchain is required with Docker.
 
-> **Disk data warning:** `make disk.img`, `make iso` and `run.ps1 build` recreate the 64 MiB `disk.img` from the template and built applications. Back up guest data before rebuilding. The regression runner below creates a separate test disk instead.
+> **Disk data warning:** `make disk.img`, `make iso` and `run.ps1 build` recreate the 512 MiB `disk.img` from the template and built applications. Back up guest data before rebuilding. The regression runner below creates a separate test disk instead.
 
 ### Linux / Docker compilation
 
@@ -331,7 +332,18 @@ The disk image is generated from `disk_structure/` plus the built userland binar
 make disk.img
 ```
 
-The current Makefile creates a 64 MiB Ext2 image and stages user applications under `/bin`.
+The current Makefile creates a 512 MiB Ext2 image and stages user applications
+under `/bin`. To include Chromium, provide its `out/alos-blink` directory in a
+build-environment path:
+
+```bash
+make fs_root CHROMIUM_RUNTIME_DIR=/path/to/out/alos-blink
+make disk.img
+```
+
+This strips and installs `content_shell`, `content_shell.pak`, `icudtl.dat`
+and the available V8 snapshots. Without `CHROMIUM_RUNTIME_DIR`, the Chromium
+launcher entry and runtime are omitted so no broken launcher is staged.
 
 ### Running
 
@@ -349,7 +361,7 @@ make distclean           # Also remove Limine
 
 `make run-qemu` currently invokes `qemu-system-amd64` and uses firmware paths under `/usr/share/OVMF/`; ensure the executable and firmware exist on your distribution. Fast targets configure host-side KVM/SDL/OpenGL, not an ALOS OpenGL implementation.
 
-On Windows, `run-debug.ps1` builds and runs the OS in a second PowerShell window and follows `serial.log` using `logs.ps1`. It does not enable GDB pause mode; use `run.ps1 debug` for that.
+On Windows, `run-debug.ps1` builds and runs the OS in a second PowerShell window and follows `serial.log` using `logs.ps1`. It uses four vCPUs and tries WHPX with a TCG fallback. Use `-Accel tcg` to select TCG, or `run.ps1 debug` to start paused for GDB.
 
 ## Regression testing
 
@@ -362,13 +374,15 @@ docker tag alos-runtime alos-build
 .\ports\chromium\scripts\test-vm.ps1 -Runtime -SkipBuild -Cpu max
 ```
 
-The runner builds kernel/userland, refreshes staging, creates a separate temporary Ext2 disk and executes native tests in headless QEMU with one CPU and virtio-net. It preserves the working `disk.img` and writes build/image/serial logs into its output directory. `-SkipBuild` requires existing binaries and ISO to match the sources.
+The runner builds kernel/userland, refreshes staging, creates a separate temporary Ext2 disk and executes native tests in headless QEMU with virtio-net. It defaults to one CPU; `-Smp 4` exercises four. It preserves the working `disk.img` but rebuilds `fs_root`, so use a separate checkout if staging must be preserved. `-SkipBuild` requires existing binaries and ISO to match the sources.
+
+For experimental Chromium, `-ContentShellPath ... -MeasureBoot` records host-side startup and first-paint timings; see [measurement details](docs/chromium-port.md).
 
 The default suite covers mmap, fork, exec, threads, VFS and SLIRP gateway ping. `-Runtime` adds SIMD context switching, TLS, clocks, pthread, floating-point parsing/printf and C++ CRT/TLS tests. `qemu64` covers the FXSAVE path; `max` exercises XSAVE/AVX. Some mmap tests deliberately fault child processes; completion markers and assertions determine success.
 
 The optional `-ComplexCpp` suite requires a separately built `complex-cpp-test` linked against the target upstream C++ archives. See [Chromium runtime build instructions](docs/chromium-port.md).
 
-For GUI changes, also exercise the official desktop interactively: launch GUI Demo from Apps, move/resize windows, check focus and input, and close clients. A legacy `/bin/gui-test` run does not validate the multiprocess desktop.
+For GUI changes, exercise the official desktop interactively: launch GUI Demo from Apps, move/resize windows, check focus and input, and close clients.
 
 ## QEMU Configuration
 

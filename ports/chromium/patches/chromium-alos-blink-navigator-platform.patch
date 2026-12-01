@@ -1,0 +1,12 @@
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -34,6 +34,8 @@ String GetReducedNavigatorPlatform() {
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   return "Linux x86_64";
++#elif BUILDFLAG(IS_ALOS)
++  return "ALOS x86_64";
+ #elif BUILDFLAG(IS_IOS)
+   return "iPhone";
+ #else
+ #error Unsupported platform

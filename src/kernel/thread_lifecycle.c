@@ -102,6 +102,12 @@ int thread_user_register(uint32_t tid, uint64_t descriptor, uint64_t stack,
   return 0;
 }
 
+void thread_completion_discard(process_t *process, thread_t *thread) {
+  if (!thread->completion) return;
+  remove_record(process, thread->completion);
+  thread->completion = NULL;
+}
+
 void thread_completion_cleanup(process_t *process) {
   while (process->thread_completions)
     remove_record(process, process->thread_completions);

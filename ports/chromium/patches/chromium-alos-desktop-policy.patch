@@ -1,0 +1,46 @@
+diff --git a/components/policy/tools/generate_policy_source.gni b/components/policy/tools/generate_policy_source.gni
+--- a/components/policy/tools/generate_policy_source.gni
++++ b/components/policy/tools/generate_policy_source.gni
+@@ -46,9 +46,14 @@
+     policy_templates_generated_json_path =
+         "$policy_templates_base_dir/policy_templates.json"
+ 
+-    script = "//components/policy/tools/generate_policy_source.py"
+-
+-    deps = [ "//components/policy:generate_policy_templates" ]
++    script = "//components/policy/tools/generate_policy_source.py"
++    policy_platform = target_os
++    if (is_alos) {
++      # Reuse the desktop policy schema for the shared Chromium components.
++      policy_platform = "linux"
++    }
++
++    deps = [ "//components/policy:generate_policy_templates" ]
+     inputs = [ policy_templates_generated_json_path ]
+     outputs = [
+       chrome_settings_proto_path,
+@@ -59,8 +64,8 @@
+       "--chrome-version-major=" + chrome_version_major,
+       "--policy-templates-file=" +
+           rebase_path(policy_templates_generated_json_path, root_build_dir),
+-      "--target-platform=" + target_os,
+-    ]
++      "--target-platform=" + policy_platform,
++    ]
+     if (!chunking) {
+       args += [ "--no-chunking" ]
+     }
+diff --git a/components/content_settings/core/browser/website_settings_registry.cc b/components/content_settings/core/browser/website_settings_registry.cc
+--- a/components/content_settings/core/browser/website_settings_registry.cc
++++ b/components/content_settings/core/browser/website_settings_registry.cc
+@@ -66,8 +66,8 @@
+ #if BUILDFLAG(IS_WIN)
+   if (!(platform & PLATFORM_WINDOWS))
+     return nullptr;
+-#elif BUILDFLAG(IS_LINUX)
+-  if (!(platform & PLATFORM_LINUX))
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_ALOS)
++  if (!(platform & PLATFORM_LINUX))
+     return nullptr;
+ #elif BUILDFLAG(IS_MAC)
+   if (!(platform & PLATFORM_MAC))

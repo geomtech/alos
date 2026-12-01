@@ -1,0 +1,30 @@
+diff --git a/base/process/memory.cc b/base/process/memory.cc
+--- a/base/process/memory.cc
++++ b/base/process/memory.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/process/memory.h"
+ 
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "base/allocator/buildflags.h"
+@@ -28,6 +29,18 @@
+ 
+ namespace base {
+ 
++#if BUILDFLAG(IS_ALOS)
++// Chromium leaves the ALOS libc in charge of process-wide allocations.
++bool UncheckedMalloc(size_t size, void** result) {
++  *result = malloc(size);
++  return *result != nullptr;
++}
++
++void UncheckedFree(void* ptr) {
++  free(ptr);
++}
++#endif
++
+ // Defined in memory_mac.mm for macOS + use_partition_alloc_as_malloc=false.
+ // In case of use_partition_alloc_as_malloc=true, no need to route the call to
+ // the system default calloc of macOS.

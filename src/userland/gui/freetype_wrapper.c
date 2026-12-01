@@ -127,8 +127,10 @@ static ft_cached_glyph_t* glyph_cache_load(ft_font_t* font,
     if (glyph_index == 0)
         return NULL;
 
-    FT_Error error =
-        FT_Load_Glyph(font->face, glyph_index, FT_LOAD_RENDER);
+    FT_Int32 flags = FT_LOAD_RENDER;
+    if (font->disable_hinting)
+        flags |= FT_LOAD_NO_HINTING;
+    FT_Error error = FT_Load_Glyph(font->face, glyph_index, flags);
     if (error)
         return NULL;
 
@@ -310,6 +312,13 @@ int ft_set_font_size(ft_font_t* font, uint32_t size) {
 
     font->size = size;
     return 0;
+}
+
+void ft_set_hinting(ft_font_t* font, bool enabled) {
+    if (!font || font->disable_hinting == !enabled)
+        return;
+    glyph_cache_invalidate_font(font);
+    font->disable_hinting = !enabled;
 }
 
 /* Récupère les métriques d'un glyphe */

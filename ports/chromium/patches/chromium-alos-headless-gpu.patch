@@ -1,0 +1,87 @@
+diff --git a/gpu/config/gpu_test_config.cc b/gpu/config/gpu_test_config.cc
+--- a/gpu/config/gpu_test_config.cc
++++ b/gpu/config/gpu_test_config.cc
+@@ -87,6 +87,8 @@ int GetCurrentOS() {
+   return GPUTestConfig::kOsFuchsia;
+ #elif BUILDFLAG(IS_IOS)
+   return GPUTestConfig::kOsIOS;
++#elif BUILDFLAG(IS_ALOS)
++  return GPUTestConfig::kOsUnknown;
+ #else
+ #error "unknown os"
+ #endif
+diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
+--- a/gpu/ipc/service/BUILD.gn
++++ b/gpu/ipc/service/BUILD.gn
+@@ -146,12 +146,13 @@ component("service") {
+       "arc_shared_image_interface.h",
+     ]
+   }
+-  if (use_ozone) {
++  if (use_ozone && !is_alos) {
+     sources += [
+       "gpu_memory_buffer_factory_native_pixmap.cc",
+       "gpu_memory_buffer_factory_native_pixmap.h",
+     ]
+-
++  }
++  if (use_ozone) {
+     deps += [ "//ui/ozone" ]
+   }
+   if (is_fuchsia) {
+diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -54,7 +54,9 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_OZONE)
++#if BUILDFLAG(ENABLE_VULKAN)
+ #include "gpu/vulkan/drm_modifiers_filter_vulkan.h"
++#endif
+ #include "ui/ozone/public/drm_modifiers_filter.h"
+ #include "ui/ozone/public/ozone_platform.h"
+ #include "ui/ozone/public/surface_factory_ozone.h"
+diff --git a/gpu/command_buffer/service/BUILD.gn b/gpu/command_buffer/service/BUILD.gn
+--- a/gpu/command_buffer/service/BUILD.gn
++++ b/gpu/command_buffer/service/BUILD.gn
+@@ -410,7 +410,7 @@ target(link_target_type, "gles2") {
+ 
+   deps += [ "//third_party/angle:translator" ]
+ 
+-  if (use_ozone) {
++  if (use_ozone && !is_alos) {
+     sources += [
+       "shared_image/gl_ozone_image_representation.cc",
+       "shared_image/gl_ozone_image_representation.h",
+@@ -420,6 +420,8 @@ target(link_target_type, "gles2") {
+       "shared_image/ozone_image_gl_textures_holder.cc",
+       "shared_image/ozone_image_gl_textures_holder.h",
+     ]
++  }
++  if (use_ozone) {
+     deps += [
+       "//ui/base:features",
+       "//ui/ozone",
+diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+@@ -61,7 +61,9 @@
+ #endif  // BUILDFLAG(ENABLE_VULKAN)
+ 
+ #if BUILDFLAG(IS_OZONE)
++#if !BUILDFLAG(IS_ALOS)
+ #include "gpu/command_buffer/service/shared_image/ozone_image_backing_factory.h"
++#endif
+ #include "ui/ozone/public/gl_ozone.h"
+ #include "ui/ozone/public/ozone_platform.h"
+ #include "ui/ozone/public/surface_factory_ozone.h"
+@@ -288,7 +290,7 @@ SharedImageFactory::SharedImageFactory(
+         context_state_->vk_context_provider());
+     factories_.push_back(std::move(ahb_factory));
+   }
+-#elif BUILDFLAG(IS_OZONE)
++#elif BUILDFLAG(IS_OZONE) && !BUILDFLAG(IS_ALOS)
+   // For all Ozone platforms - Desktop Linux, ChromeOS, Fuchsia, CastOS.
+   if (ui::OzonePlatform::GetInstance()
+           ->GetPlatformRuntimeProperties()

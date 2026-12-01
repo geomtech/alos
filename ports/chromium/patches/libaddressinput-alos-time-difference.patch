@@ -1,0 +1,16 @@
+diff --git a/cpp/src/validating_util.cc b/cpp/src/validating_util.cc
+--- a/cpp/src/validating_util.cc
++++ b/cpp/src/validating_util.cc
+@@ -127,7 +127,11 @@
+   //    60 minutes per hour *
+   //    60 seconds per minute.
+   static const double kOneMonthInSeconds = 30.0 * 24.0 * 60.0 * 60.0;
+-  double age_in_seconds = difftime(now, timestamp);
++#if defined(__ALOS__)
++  double age_in_seconds = static_cast<long double>(now) - timestamp;
++#else
++  double age_in_seconds = difftime(now, timestamp);
++#endif
+   return !(age_in_seconds < 0.0) && age_in_seconds < kOneMonthInSeconds;
+ }
+ 

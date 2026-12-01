@@ -4,7 +4,7 @@
  * Caractères ASCII 32-126 (95 caractères).
  */
 
-#include "../font.h"
+#include <stdint.h>
 
 /* Police Roboto 8x16 - glyphes bitmap (1 bit par pixel, MSB first) */
 const uint8_t roboto_font_8x16[] = {
@@ -104,18 +104,3 @@ const uint8_t roboto_font_8x16[] = {
     /* } (125) */ 0x00,0x30,0x08,0x08,0x08,0x08,0x06,0x08,0x08,0x08,0x08,0x30,0x00,0x00,0x00,0x00,
     /* ~ (126) */ 0x00,0x00,0x00,0x00,0x00,0x31,0x49,0x46,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
 };
-
-/* Structure de la police Roboto */
-const font_t roboto_font = {
-    .glyphs = roboto_font_8x16,
-    .glyph_width = 8,
-    .glyph_height = 16,
-    .bytes_per_glyph = 16,
-    .first_char = 32,
-    .num_chars = 95,
-    .style = FONT_STYLE_REGULAR,
-    .name = "Roboto"
-};
-
-/* Pointeur exporté */
-const font_t* font_roboto = &roboto_font;

@@ -5,6 +5,7 @@
 #include "../include/errno.h"
 #include "../include/string.h"
 #include "../mm/kheap.h"
+#include "../net/l4/tcp.h"
 
 #define EPOLL_MAX_WATCHES MAX_FD
 
@@ -13,6 +14,7 @@ typedef struct {
     int fd;
     uint32_t events;
     uint32_t last_ready;
+    uint64_t recv_generation;
     uint64_t data;
     int disabled;
     open_file_description_t *description;
@@ -38,6 +40,7 @@ static int watchable(open_file_description_t *description) {
     return description->type == FILE_TYPE_PIPE ||
            description->type == FILE_TYPE_SOCKET ||
            description->type == FILE_TYPE_UNIX_SOCKET ||
+           description->type == FILE_TYPE_UDP_SOCKET ||
            description->type == FILE_TYPE_IPC;
 }
 
@@ -84,8 +87,18 @@ static int scan_set(struct epoll_set *set, struct alos_epoll_event *output,
 
         uint32_t current = ready_mask(entry);
         uint32_t deliver = entry->disabled ? 0 : current;
-        if (entry->events & ALOS_EPOLLET)
-            deliver &= ~entry->last_ready;
+        if (entry->events & ALOS_EPOLLET) {
+            uint32_t last = entry->last_ready;
+            open_file_description_t *d = entry->description;
+            if (d->type == FILE_TYPE_SOCKET && d->socket) {
+                uint64_t generation = d->socket->recv_generation;
+                /* Le tampon peut s'être vidé puis rempli entre deux scans. */
+                if (generation != entry->recv_generation)
+                    last &= ~(ALOS_EPOLLIN | ALOS_EPOLLRDNORM);
+                if (consume) entry->recv_generation = generation;
+            }
+            deliver &= ~last;
+        }
 
         if (deliver) {
             if (output) {

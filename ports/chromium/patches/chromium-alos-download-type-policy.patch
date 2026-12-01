@@ -1,0 +1,33 @@
+diff --git a/components/safe_browsing/content/resources/BUILD.gn b/components/safe_browsing/content/resources/BUILD.gn
+--- a/components/safe_browsing/content/resources/BUILD.gn
++++ b/components/safe_browsing/content/resources/BUILD.gn
+@@ -29,9 +29,11 @@
+     target_arch = "win"
+   } else if (is_mac) {
+     target_arch = "mac"
+-  } else if (is_linux) {
+-    target_arch = "linux"
+-  } else {
++  } else if (is_linux) {
++    target_arch = "linux"
++  } else if (is_alos) {
++    target_arch = "alos"
++  } else {
+     # This will cause the script to fail.
+     target_arch = "unknown_target_arch"
+   }
+diff --git a/components/safe_browsing/content/resources/gen_file_type_proto.py b/components/safe_browsing/content/resources/gen_file_type_proto.py
+--- a/components/safe_browsing/content/resources/gen_file_type_proto.py
++++ b/components/safe_browsing/content/resources/gen_file_type_proto.py
+@@ -31,8 +31,9 @@
+ #   value: proto-platform_type (int)
+ def PlatformTypes():
+     return {
+-        # LINT.IfChange(PlatformTypes)
+-        "android":
++        # LINT.IfChange(PlatformTypes)
++        "alos": download_file_types_pb2.DownloadFileType.PLATFORM_TYPE_ANY,
++        "android":
+         download_file_types_pb2.DownloadFileType.PLATFORM_TYPE_ANDROID,
+         "chromeos":
+         download_file_types_pb2.DownloadFileType.PLATFORM_TYPE_CHROME_OS,

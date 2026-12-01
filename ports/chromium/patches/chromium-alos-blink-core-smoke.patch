@@ -1,0 +1,13 @@
+diff --git a/third_party/blink/renderer/core/BUILD.gn b/third_party/blink/renderer/core/BUILD.gn
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -245,6 +245,9 @@ component("core") {
+ 
+   visibility = []  # Allow re-assignment of list.
+   visibility = [ "//third_party/blink/*" ]
++  if (is_alos) {
++    visibility += [ "//alos_native/blink:blink_core_smoke" ]
++  }
+ 
+   sources = [
+     "core_initializer.cc",

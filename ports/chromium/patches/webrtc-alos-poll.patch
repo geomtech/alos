@@ -1,0 +1,139 @@
+diff --git a/rtc_base/physical_socket_server.h b/rtc_base/physical_socket_server.h
+--- a/rtc_base/physical_socket_server.h
++++ b/rtc_base/physical_socket_server.h
+@@ -27,7 +27,7 @@
+ #include <sys/epoll.h>
+ 
+ #define WEBRTC_USE_EPOLL 1
+-#elif defined(WEBRTC_FUCHSIA) || defined(WEBRTC_MAC)
++#elif defined(WEBRTC_FUCHSIA) || defined(WEBRTC_MAC) || defined(__ALOS__)
+ // Fuchsia implements select and poll but not epoll, and testing shows that poll
+ // is faster than select.
+ #include <poll.h>
+@@ -112,7 +112,9 @@
+   static int ToCmsWait(TimeDelta max_wait_duration);
+ 
+ #if defined(WEBRTC_POSIX)
+-  bool WaitSelect(int cmsWait, bool process_io);
++#if !defined(__ALOS__)
++  bool WaitSelect(int cmsWait, bool process_io);
++#endif
+ 
+ #if defined(WEBRTC_USE_EPOLL)
+   void AddEpoll(Dispatcher* dispatcher, uint64_t key);
+diff --git a/rtc_base/physical_socket_server.cc b/rtc_base/physical_socket_server.cc
+--- a/rtc_base/physical_socket_server.cc
++++ b/rtc_base/physical_socket_server.cc
+@@ -49,7 +49,9 @@
+ #include <poll.h>
+ #endif
+ #include <sys/ioctl.h>
+-#include <sys/select.h>
++#if !defined(__ALOS__)
++#include <sys/select.h>
++#endif
+ #include <unistd.h>
+ #endif
+ 
+@@ -78,8 +80,8 @@
+ typedef void* SockOptArg;
+ #endif  // WEBRTC_POSIX
+ 
+-#if defined(WEBRTC_POSIX) && !defined(WEBRTC_MAC)
+-int64_t GetSocketRecvTimestamp(int socket) {
++#if defined(WEBRTC_POSIX) && !defined(WEBRTC_MAC) && !defined(__ALOS__)
++int64_t GetSocketRecvTimestamp(int socket) {
+   struct timeval tv_ioctl;
+   int ret = ioctl(socket, SIOCGSTAMP, &tv_ioctl);
+   if (ret != 0)
+@@ -516,9 +518,9 @@
+   socklen_t addr_len = sizeof(addr_storage);
+   sockaddr* addr = reinterpret_cast<sockaddr*>(&addr_storage);
+ 
+-#if defined(WEBRTC_POSIX)
+-  int received = 0;
+-  iovec iov = {.iov_base = buffer, .iov_len = length};
++#if defined(WEBRTC_POSIX) && !defined(__ALOS__)
++  int received = 0;
++  iovec iov = {.iov_base = buffer, .iov_len = length};
+   msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+   if (out_addr) {
+     out_addr->Clear();
+@@ -698,7 +700,7 @@
+       *slevel = IPPROTO_IP;
+       *sopt = IP_DONTFRAGMENT;
+       break;
+-#elif defined(WEBRTC_MAC) || defined(BSD)
++#elif defined(WEBRTC_MAC) || defined(BSD) || defined(__ALOS__)
+       RTC_LOG(LS_WARNING) << "Socket::OPT_DONTFRAGMENT not supported.";
+       return -1;
+ #elif defined(WEBRTC_POSIX)
+@@ -832,14 +834,16 @@
+   ioctlsocket(s_, FIONBIO, &argp);
+ #elif defined(WEBRTC_POSIX)
+   fcntl(s_, F_SETFL, fcntl(s_, F_GETFL, 0) | O_NONBLOCK);
+-  int value = 1;
+-  // Attempt to get receive packet timestamp from the socket.
+-  if (::setsockopt(s_, SOL_SOCKET, SO_TIMESTAMP, &value, sizeof(value)) != 0) {
+-    RTC_DLOG(LS_ERROR) << "::setsockopt failed. errno: " << LAST_SYSTEM_ERROR;
+-  }
+-#endif
+-
+-#if defined(WEBRTC_IOS)
++#if !defined(__ALOS__)
++  int value = 1;
++  // Attempt to get receive packet timestamp from the socket.
++  if (::setsockopt(s_, SOL_SOCKET, SO_TIMESTAMP, &value, sizeof(value)) != 0) {
++    RTC_DLOG(LS_ERROR) << "::setsockopt failed. errno: " << LAST_SYSTEM_ERROR;
++  }
++#endif  // !defined(__ALOS__)
++#endif
++
++#if defined(WEBRTC_IOS)
+   // iOS may kill sockets when the app is moved to the background
+   // (specifically, if the app doesn't use the "voip" UIBackgroundMode). When
+   // we attempt to write to such a socket, SIGPIPE will be raised, which by
+@@ -1498,7 +1502,8 @@
+ }
+ #endif  // WEBRTC_USE_POLL || WEBRTC_USE_EPOLL
+ 
+-bool PhysicalSocketServer::WaitSelect(int cmsWait, bool process_io) {
++#if !defined(__ALOS__)
++bool PhysicalSocketServer::WaitSelect(int cmsWait, bool process_io) {
+   // Calculate timing information
+ 
+   struct timeval* ptvWait = nullptr;
+@@ -1618,12 +1623,13 @@
+     }
+   }
+ 
+-  return true;
+-}
+-
+-#if defined(WEBRTC_USE_EPOLL)
+-
+-void PhysicalSocketServer::AddEpoll(Dispatcher* pdispatcher, uint64_t key) {
++  return true;
++}
++#endif  // !defined(__ALOS__)
++
++#if defined(WEBRTC_USE_EPOLL)
++
++void PhysicalSocketServer::AddEpoll(Dispatcher* pdispatcher, uint64_t key) {
+   RTC_DCHECK(epoll_fd_ != INVALID_SOCKET);
+   int fd = pdispatcher->GetDescriptor();
+   RTC_DCHECK(fd != INVALID_SOCKET);
+diff --git a/rtc_base/platform_thread.cc b/rtc_base/platform_thread.cc
+--- a/rtc_base/platform_thread.cc
++++ b/rtc_base/platform_thread.cc
+@@ -52,7 +52,9 @@
+   // Setting thread priorities is not supported in NaCl, Fuchsia or Emscripten
+   // without pthreads.
+   return true;
+-#elif defined(WEBRTC_CHROMIUM_BUILD) && defined(WEBRTC_LINUX)
++#elif defined(__ALOS__)
++  return priority == ThreadPriority::kNormal;
++#elif defined(WEBRTC_CHROMIUM_BUILD) && defined(WEBRTC_LINUX)
+   // TODO(tommi): Switch to the same mechanism as Chromium uses for changing
+   // thread priorities.
+   return true;

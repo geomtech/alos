@@ -42,6 +42,7 @@ static bool keyboard_sem_initialized = false;
 
 /* État des modificateurs */
 static volatile bool ctrl_pressed = false;
+static volatile bool right_ctrl_pressed = false;
 static volatile bool shift_pressed = false;
 static volatile bool alt_pressed = false;
 static volatile bool altgr_pressed = false; /* Alt droit (AltGr) */
@@ -114,6 +115,7 @@ void keyboard_init(void) {
 
   /* Initialiser les modificateurs */
   ctrl_pressed = false;
+  right_ctrl_pressed = false;
   shift_pressed = false;
   alt_pressed = false;
   altgr_pressed = false;
@@ -195,6 +197,29 @@ const char *keyboard_get_layout(void) {
   return km ? km->name : "unknown";
 }
 
+static void push_key_event(uint8_t scancode, bool extended, bool pressed) {
+  input_event_t event = {0};
+  event.type = pressed ? EVENT_KEY_DOWN : EVENT_KEY_UP;
+  event.data.key.scancode = extended ? 0xe000 | scancode : scancode;
+  event.data.key.flags = ((ctrl_pressed || right_ctrl_pressed) ? 0x01 : 0) |
+                         (shift_pressed ? 0x02 : 0) |
+                         (alt_pressed ? 0x04 : 0) |
+                         (altgr_pressed ? 0x08 : 0);
+  const keymap_t *km = keymap_get_current();
+  if (km && !extended) {
+    unsigned char key = shift_pressed ? km->shift[scancode]
+                                      : km->normal[scancode];
+    if (altgr_pressed && km->altgr[scancode]) {
+      key = km->altgr[scancode];
+    } else if (capslock_active) {
+      if (key >= 'a' && key <= 'z') key -= 'a' - 'A';
+      else if (key >= 'A' && key <= 'Z') key += 'a' - 'A';
+    }
+    event.data.key.key = key;
+  }
+  input_push_event(&event);
+}
+
 /**
  * Handler d'interruption clavier (IRQ1).
  * Stocke les caractères dans le buffer au lieu de les afficher.
@@ -202,6 +227,9 @@ const char *keyboard_get_layout(void) {
  */
 void keyboard_handler_c(void) {
   /* 1. Lire le scancode */
+  /* L'IRQ peut etre perimee apres une lecture pollee du controleur 8042. */
+  uint8_t status = inb(0x64);
+  if (!(status & 0x01) || (status & 0x20)) return;
   uint8_t scancode = inb(0x60);
 
   /* Debug: log keyboard IRQ (disabled to reduce spam) */
@@ -214,6 +242,7 @@ void keyboard_handler_c(void) {
   }
 
   /* 3. Gérer les modificateurs (appui et relâchement) */
+  bool extended = e0_prefix;
 
   /* Relâchement de touche (bit 7 = 1) */
   if (scancode & 0x80) {
@@ -223,6 +252,8 @@ void keyboard_handler_c(void) {
       /* Touche étendue relâchée */
       if (released == SCANCODE_LALT) {
         altgr_pressed = false; /* AltGr (Alt droit) relâché */
+      } else if (released == SCANCODE_LCTRL) {
+        right_ctrl_pressed = false;
       }
       e0_prefix = false;
     } else {
@@ -239,6 +270,7 @@ void keyboard_handler_c(void) {
         break;
       }
     }
+    push_key_event(released, extended, false);
     /* EOI sent by irq_handler */
     return;
   }
@@ -250,6 +282,7 @@ void keyboard_handler_c(void) {
     if (scancode == SCANCODE_LALT) {
       altgr_pressed = true;
       e0_prefix = false;
+      push_key_event(scancode, true, true);
       return; /* EOI sent by irq_handler */
     }
     /* Autres touches étendues (flèches, etc.) */
@@ -258,7 +291,8 @@ void keyboard_handler_c(void) {
 
   switch (scancode) {
   case SCANCODE_LCTRL:
-    ctrl_pressed = true;
+    if (extended) right_ctrl_pressed = true;
+    else ctrl_pressed = true;
     break;
 
   case SCANCODE_LSHIFT:
@@ -320,11 +354,11 @@ void keyboard_handler_c(void) {
           /* Ne pas mettre dans le buffer, attendre le prochain caractère */
         }
         /* Vérifier CTRL+C */
-        else if (ctrl_pressed && (c == 'c' || c == 'C')) {
+        else if ((ctrl_pressed || right_ctrl_pressed) && (c == 'c' || c == 'C')) {
           keyboard_buffer_put(KEY_CTRL_C);
         }
         /* Vérifier CTRL+D */
-        else if (ctrl_pressed && (c == 'd' || c == 'D')) {
+        else if ((ctrl_pressed || right_ctrl_pressed) && (c == 'd' || c == 'D')) {
           keyboard_buffer_put(KEY_CTRL_D);
         } else {
           pending_dead_key = 0;
@@ -349,35 +383,7 @@ void keyboard_handler_c(void) {
     break;
   }
 
-  /* === GENERATE INPUT EVENT === */
-  /* On envoie l'événement brute en plus de la gestion console ci-dessus */
-  input_event_t ev;
-  ev.type = (scancode & 0x80) ? EVENT_KEY_UP : EVENT_KEY_DOWN;
-  ev.time = 0;
-  ev.data.key.scancode = scancode;
-  ev.data.key.key = 0;
-  ev.data.key.flags = 0;
-
-  if (ctrl_pressed)
-    ev.data.key.flags |= 0x01;
-  if (shift_pressed)
-    ev.data.key.flags |= 0x02;
-  if (alt_pressed)
-    ev.data.key.flags |= 0x04;
-
-  /* Tentative simple de résolution ASCII pour l'event */
-  /* (C'est redondant avec switch dessus, mais plus propre pour le GUI) */
-  if (ev.type == EVENT_KEY_DOWN && scancode < 128) {
-    const keymap_t *km = keymap_get_current();
-    if (km) {
-      if (shift_pressed)
-        ev.data.key.key = km->shift[scancode];
-      else
-        ev.data.key.key = km->normal[scancode];
-    }
-  }
-
-  input_push_event(&ev);
+  push_key_event(scancode, extended, true);
 
   /* Note: EOI is sent by irq_handler() in idt.c, not here */
 }

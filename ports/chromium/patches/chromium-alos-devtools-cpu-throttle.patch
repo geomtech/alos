@@ -1,0 +1,47 @@
+diff --git a/third_party/blink/renderer/platform/scheduler/common/thread_cpu_throttler.cc b/third_party/blink/renderer/platform/scheduler/common/thread_cpu_throttler.cc
+--- a/third_party/blink/renderer/platform/scheduler/common/thread_cpu_throttler.cc
++++ b/third_party/blink/renderer/platform/scheduler/common/thread_cpu_throttler.cc
+@@ -14,8 +14,8 @@
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ 
+-#if BUILDFLAG(IS_POSIX)
+-#include <signal.h>
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_ALOS)
++#include <signal.h>
+ #define USE_SIGNALS 1
+ #elif BUILDFLAG(IS_WIN)
+ #include <windows.h>
+@@ -200,8 +200,14 @@
+ ThreadCPUThrottler::ThreadCPUThrottler() = default;
+ ThreadCPUThrottler::~ThreadCPUThrottler() = default;
+ 
+-void ThreadCPUThrottler::SetThrottlingRate(double rate) {
+-  if (rate <= 1) {
++void ThreadCPUThrottler::SetThrottlingRate(double rate) {
++#if BUILDFLAG(IS_ALOS)
++  if (rate > 1) {
++    LOG(ERROR) << "CPU throttling is unsupported on ALOS.";
++    return;
++  }
++#endif
++  if (rate <= 1) {
+     if (throttling_thread_) {
+       throttling_thread_.reset();
+     }
+diff --git a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
+--- a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
++++ b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
+@@ -491,7 +491,11 @@
+   protocol::Response response = AssertPage();
+   if (!response.IsSuccess())
+     return response;
+-  cpu_throttling_rate_.Set(rate);
++#if defined(__ALOS__)
++  if (rate > 1)
++    return protocol::Response::ServerError("CPU throttling is unsupported on ALOS");
++#endif
++  cpu_throttling_rate_.Set(rate);
+   scheduler::ThreadCPUThrottler::GetInstance()->SetThrottlingRate(rate);
+   return response;
+ }

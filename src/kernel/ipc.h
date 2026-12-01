@@ -11,7 +11,7 @@ typedef struct ipc_endpoint ipc_endpoint_t;
 
 #define IPC_NAME_MAX 31
 #define IPC_MAX_PAYLOAD 2048
-#define IPC_QUEUE_DEPTH 32
+#define IPC_QUEUE_DEPTH 128
 #define IPC_NONBLOCK 0xFFFFFFFFU
 
 typedef struct {

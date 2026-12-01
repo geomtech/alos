@@ -1,0 +1,51 @@
+diff --git a/rtc_base/platform_thread_types.cc b/rtc_base/platform_thread_types.cc
+--- a/rtc_base/platform_thread_types.cc
++++ b/rtc_base/platform_thread_types.cc
+@@ -20,6 +20,10 @@
+ #endif
+ #endif
+ 
++#if defined(__ALOS__)
++#include <unistd.h>
++#endif
++
+ #if defined(WEBRTC_WIN)
+ #include <iterator>
+ 
+@@ -46,7 +50,7 @@ PlatformThreadId CurrentThreadId() {
+ #elif defined(WEBRTC_POSIX)
+ #if defined(WEBRTC_MAC) || defined(WEBRTC_IOS)
+   return pthread_mach_thread_np(pthread_self());
+-#elif defined(WEBRTC_ANDROID)
++#elif defined(WEBRTC_ANDROID) || defined(__ALOS__)
+   return gettid();
+ #elif defined(WEBRTC_FUCHSIA)
+   return zx_thread_self();
+diff --git a/rtc_base/ip_address.cc b/rtc_base/ip_address.cc
+--- a/rtc_base/ip_address.cc
++++ b/rtc_base/ip_address.cc
+@@ -31,6 +31,16 @@
+ namespace webrtc {
+ 
+ // Prefixes used for categorizing IPv6 addresses.
++#if defined(__ALOS__)
++// The ALOS ABI stores IPv6 addresses as a single byte array.
++static constexpr in6_addr kV4MappedPrefix = {
++    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF}};
++static constexpr in6_addr k6To4Prefix = {{0x20, 0x02}};
++static constexpr in6_addr kTeredoPrefix = {{0x20, 0x01}};
++static constexpr in6_addr kV4CompatibilityPrefix = {};
++static constexpr in6_addr k6BonePrefix = {{0x3f, 0xfe}};
++static constexpr in6_addr kPrivateNetworkPrefix = {{0xFD}};
++#else
+ static const in6_addr kV4MappedPrefix = {
+     {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0}}};
+ static const in6_addr k6To4Prefix = {{{0x20, 0x02, 0}}};
+@@ -39,6 +49,7 @@ static const in6_addr kTeredoPrefix = {{{0x20, 0x01, 0x00, 0x00}}};
+ static const in6_addr kV4CompatibilityPrefix = {{{0}}};
+ static const in6_addr k6BonePrefix = {{{0x3f, 0xfe, 0}}};
+ static const in6_addr kPrivateNetworkPrefix = {{{0xFD}}};
++#endif
+ 
+ static bool IPIsHelper(const IPAddress& ip,
+                        const in6_addr& tomatch,

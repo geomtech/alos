@@ -62,6 +62,24 @@ void xstate_init(void) {
   KLOG_INFO_HEX("CPU", "XCR0 enabled mask: ", (uint32_t)state_mask);
 }
 
+/*
+ * Applique sur un AP la configuration xstate choisie par le BSP (lecture
+ * seule des globaux initialisés avant le démarrage des AP, sans journal).
+ * Retourne 0, ou -1 si l'AP ne supporte pas XSAVE alors que le BSP l'utilise.
+ */
+int xstate_init_ap(void) {
+  if (use_xsave) {
+    uint32_t a, b, c, d;
+    cpuid(1, &a, &b, &c, &d);
+    if (!(c & (1U << 26))) return -1;
+    write_cr4(read_cr4() | (1ULL << 18));
+    __asm__ volatile("xsetbv" :: "c"(0), "a"((uint32_t)state_mask),
+                      "d"((uint32_t)(state_mask >> 32)) : "memory");
+  }
+  xstate_restore(initial_state);
+  return 0;
+}
+
 void *xstate_create(void) {
   void *state = pmm_alloc_block();
   if (state) xstate_reset(state);

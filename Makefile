@@ -7,6 +7,7 @@ CROSS_PREFIX ?= $(shell which x86_64-elf-gcc >/dev/null 2>&1 && echo "x86_64-elf
 CC = $(CROSS_PREFIX)gcc
 AS = nasm
 LD = $(CROSS_PREFIX)ld
+CHROMIUM_RUNTIME_DIR ?=
 
 # CFLAGS pour x86-64:
 # -m64 : Génère du code 64-bit
@@ -41,8 +42,8 @@ LDFLAGS = -nostdlib -z max-page-size=0x1000
 
 # Architecture (x86_64)
 # Note: boot.s est remplacé par le protocole Limine
-ARCH_SRC = src/arch/x86_64/gdt.c src/arch/x86_64/idt.c src/arch/x86_64/interrupts.s src/arch/x86_64/switch.s src/arch/x86_64/tss.c src/arch/x86_64/usermode.c src/arch/x86_64/cpu.c src/arch/x86_64/xstate.c
-ARCH_OBJ = src/arch/x86_64/gdt.o src/arch/x86_64/idt.o src/arch/x86_64/interrupts.o src/arch/x86_64/switch.o src/arch/x86_64/tss.o src/arch/x86_64/usermode.o src/arch/x86_64/cpu.o src/arch/x86_64/xstate.o
+ARCH_SRC = src/arch/x86_64/gdt.c src/arch/x86_64/idt.c src/arch/x86_64/interrupts.s src/arch/x86_64/switch.s src/arch/x86_64/tss.c src/arch/x86_64/usermode.c src/arch/x86_64/cpu.c src/arch/x86_64/xstate.c src/arch/x86_64/smp.c src/arch/x86_64/smp_entry.s src/arch/x86_64/apic.c
+ARCH_OBJ = src/arch/x86_64/gdt.o src/arch/x86_64/idt.o src/arch/x86_64/interrupts.o src/arch/x86_64/switch.o src/arch/x86_64/tss.o src/arch/x86_64/usermode.o src/arch/x86_64/cpu.o src/arch/x86_64/xstate.o src/arch/x86_64/smp.o src/arch/x86_64/smp_entry.o src/arch/x86_64/apic.o
 
 # Kernel core
 KERNEL_SRC = src/kernel/kernel.c src/kernel/console.c src/kernel/fb_console.c src/kernel/keyboard.c src/kernel/keymap.c src/kernel/timer.c src/kernel/klog.c src/kernel/process.c src/kernel/thread.c src/kernel/sync.c src/kernel/workqueue.c src/kernel/syscall.c src/kernel/elf.c src/kernel/mouse.c src/kernel/input.c src/kernel/string.c src/kernel/uaccess.c src/kernel/shared_memory.c src/kernel/ipc.c src/kernel/display.c
@@ -55,8 +56,8 @@ KERNEL_SRC += src/kernel/native_io.c src/kernel/resource.c
 KERNEL_OBJ += src/kernel/native_io.o src/kernel/resource.o
 KERNEL_SRC += src/kernel/path_ops.c
 KERNEL_OBJ += src/kernel/path_ops.o
-KERNEL_SRC += src/fs/pipe.c src/kernel/posix_file.c src/kernel/native_socket.c src/kernel/native_poll.c src/kernel/native_epoll.c src/kernel/entropy.c src/drivers/virtio_rng.c
-KERNEL_OBJ += src/fs/pipe.o src/kernel/posix_file.o src/kernel/native_socket.o src/kernel/native_poll.o src/kernel/native_epoll.o src/kernel/entropy.o src/drivers/virtio_rng.o
+KERNEL_SRC += src/fs/pipe.c src/kernel/posix_file.c src/kernel/native_socket.c src/kernel/native_poll.c src/kernel/native_epoll.c src/kernel/entropy.c src/drivers/virtio_rng.c src/drivers/gpu/gpu.c src/drivers/gpu/virtio_gpu.c
+KERNEL_OBJ += src/fs/pipe.o src/kernel/posix_file.o src/kernel/native_socket.o src/kernel/native_poll.o src/kernel/native_epoll.o src/kernel/entropy.o src/drivers/virtio_rng.o src/drivers/gpu/gpu.o src/drivers/gpu/virtio_gpu.o
 KERNEL_SRC += src/kernel/unix_socket.c
 KERNEL_OBJ += src/kernel/unix_socket.o
 
@@ -82,15 +83,15 @@ NET_L2_OBJ = src/net/l2/ethernet.o src/net/l2/arp.o
 NET_L3_SRC = src/net/l3/ipv4.c src/net/l3/icmp.c src/net/l3/route.c
 NET_L3_OBJ = src/net/l3/ipv4.o src/net/l3/icmp.o src/net/l3/route.o
 
-NET_L4_SRC = src/net/l4/udp.c src/net/l4/dhcp.c src/net/l4/dns.c src/net/l4/tcp.c src/net/l4/http.c src/net/l4/httpd.c
-NET_L4_OBJ = src/net/l4/udp.o src/net/l4/dhcp.o src/net/l4/dns.o src/net/l4/tcp.o src/net/l4/http.o src/net/l4/httpd.o
+NET_L4_SRC = src/net/l4/udp.c src/net/l4/udp_socket.c src/net/l4/dhcp.c src/net/l4/dns.c src/net/l4/tcp.c src/net/l4/http.c src/net/l4/httpd.c
+NET_L4_OBJ = src/net/l4/udp.o src/net/l4/udp_socket.o src/net/l4/dhcp.o src/net/l4/dns.o src/net/l4/tcp.o src/net/l4/http.o src/net/l4/httpd.o
 
 NET_CORE_SRC = src/net/core/net.c src/net/core/netdev.c
 NET_CORE_OBJ = src/net/core/net.o src/net/core/netdev.o
 
 # Filesystem (VFS + drivers)
-FS_SRC = src/fs/vfs.c src/fs/ext2.c src/fs/file.c
-FS_OBJ = src/fs/vfs.o src/fs/ext2.o src/fs/file.o
+FS_SRC = src/fs/vfs.c src/fs/ext2.c src/fs/block_cache.c src/fs/file.c src/fs/page_cache.c src/fs/file_lock.c
+FS_OBJ = src/fs/vfs.o src/fs/ext2.o src/fs/block_cache.o src/fs/file.o src/fs/page_cache.o src/fs/file_lock.o
 
 
 # Shell
@@ -168,6 +169,9 @@ src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.s
 src/arch/x86_64/switch.o: src/arch/x86_64/switch.s
 	$(AS) $(ASFLAGS) $< -o $@
 
+src/arch/x86_64/smp_entry.o: src/arch/x86_64/smp_entry.s
+	$(AS) $(ASFLAGS) $< -o $@
+
 src/arch/x86_64/%.o: src/arch/x86_64/%.c
 	$(CC) -c $< -o $@ $(CFLAGS)
 
@@ -219,10 +223,14 @@ src/kernel/mmio/%.o: src/kernel/mmio/%.c
 src/drivers/virtio/%.o: src/drivers/virtio/%.c
 	$(CC) -c $< -o $@ $(CFLAGS)
 
+# GPU drivers
+src/drivers/gpu/%.o: src/drivers/gpu/%.c
+	$(CC) -c $< -o $@ $(CFLAGS)
+
 # Nettoyage (garde Limine)
 clean:
 	rm -f src/arch/x86_64/*.o src/kernel/*.o src/kernel/mmio/*.o src/mm/*.o
-	rm -f src/drivers/*.o src/drivers/net/*.o src/drivers/virtio/*.o
+	rm -f src/drivers/*.o src/drivers/net/*.o src/drivers/virtio/*.o src/drivers/gpu/*.o
 	rm -f src/net/l2/*.o src/net/l3/*.o src/net/l4/*.o src/net/core/*.o
 	rm -f src/fs/*.o src/shell/*.o src/config/*.o
 	rm -f alos.elf alos.iso
@@ -368,9 +376,10 @@ fs_root: disk_structure userland
 	@cp -v src/userland/fork-test fs_root/bin/
 	@cp -v src/userland/exec-test fs_root/bin/
 	@cp -v src/userland/mmap-test fs_root/bin/
+	@cp -v src/userland/gpu-test src/userland/desktop-gpu-test src/userland/net-info-test fs_root/bin/
 	@cp -v src/userland/simd-context-test src/userland/tls-test src/userland/time-test src/userland/pthread-test src/userland/pthread-rwlock-test src/userland/semaphore-test src/userland/rusage-test src/userland/pthread-attr-test src/userland/thread-id-test src/userland/calendar-test src/userland/libc-common-test src/userland/libm-complete-test src/userland/fd-io-test src/userland/fs-metadata-test src/userland/strtod-test src/userland/printf-test src/userland/wide-format-test src/userland/crt-cxx-test src/userland/tls-cxx-test fs_root/bin/
 	@cp -v src/userland/env-test src/userland/uname-test fs_root/bin/
-	@cp -v src/userland/posix-file-test src/userland/pipe-test src/userland/socket-test src/userland/inet-test src/userland/entropy-test fs_root/bin/
+	@cp -v src/userland/posix-file-test src/userland/pipe-test src/userland/socket-test src/userland/udp-test src/userland/inet-test src/userland/entropy-test fs_root/bin/
 	@cp -v src/userland/stdio-file-test fs_root/bin/
 	@cp -v src/userland/positional-io-test fs_root/bin/
 	@cp -v src/userland/path-match-test fs_root/bin/
@@ -379,6 +388,7 @@ fs_root: disk_structure userland
 	@cp -v src/userland/vector-io-test src/userland/shared-memory-test src/userland/resource-test src/userland/native-compat-test fs_root/bin/
 	@cp -v src/userland/fs-attributes-test fs_root/bin/
 	@cp -v src/userland/msync-test fs_root/bin/
+	@cp -v src/userland/cow-test fs_root/bin/
 	@cp -v src/userland/process-control-test fs_root/bin/
 	@cp -v src/userland/path-ops-test fs_root/bin/
 	@cp -v src/userland/stack-protector-test src/userland/stack-protector-driver fs_root/bin/
@@ -386,25 +396,44 @@ fs_root: disk_structure userland
 	@cp -v src/userland/unix-socket-test fs_root/bin/
 	@cp -v src/userland/epoll-test src/userland/ipc-poll-test fs_root/bin/
 	@cp -v src/userland/int128-runtime-test fs_root/bin/
-	@cp -v src/userland/gui-test fs_root/bin/gui-test
+	@cp -v src/userland/lock-test fs_root/bin/
+	@cp -v src/userland/smp-test fs_root/bin/
+	@rm -f fs_root/bin/gui-test
 	@cp -v src/userland/desktop_app fs_root/bin/gui
 	@cp -v src/userland/gui-demo fs_root/bin/gui-demo
-	@cp -v src/userland/browser/browser fs_root/bin/browser
+	@rm -f fs_root/bin/browser
 	@cp -v src/userland/bin/* fs_root/bin/
+	@if [ -n "$(CHROMIUM_RUNTIME_DIR)" ]; then \
+		mkdir -p fs_root/share/chromium fs_root/fonts; \
+		cp -v src/userland/gui/fonts/system_font.ttf fs_root/fonts/system_font.ttf; \
+		strip --strip-all "$(CHROMIUM_RUNTIME_DIR)/content_shell" \
+			-o fs_root/bin/content_shell; \
+		cp -v "$(CHROMIUM_RUNTIME_DIR)/content_shell.pak" \
+			"$(CHROMIUM_RUNTIME_DIR)/icudtl.dat" fs_root/share/chromium/; \
+		for asset in snapshot_blob.bin v8_context_snapshot.bin; do \
+			if [ -f "$(CHROMIUM_RUNTIME_DIR)/$$asset" ]; then \
+				cp -v "$(CHROMIUM_RUNTIME_DIR)/$$asset" fs_root/share/chromium/; \
+			fi; \
+		done; \
+	else \
+		rm -f fs_root/bin/content_shell \
+			fs_root/share/applications/browser.desktop; \
+		rm -rf fs_root/share/chromium; \
+	fi
 
 verify-gui-staging: fs_root
 	@cmp -s src/userland/desktop_app fs_root/bin/gui || \
 		(echo "ERROR: fs_root/bin/gui is not the official desktop ELF"; exit 1)
-	@! cmp -s fs_root/bin/gui fs_root/bin/gui-test || \
-		(echo "ERROR: /bin/gui incorrectly contains the legacy gui-test ELF"; exit 1)
-	@echo "=== GUI staging verified: /bin/gui=desktop, /bin/gui-test=legacy ==="
+	@test ! -e fs_root/bin/gui-test || \
+		(echo "ERROR: retired /bin/gui-test is still staged"; exit 1)
+	@echo "=== GUI staging verified: /bin/gui=desktop ==="
 
 # Créer une image de disque à partir de fs_root
 disk.img: fs_root
 	@echo "=== Creating disk image from fs_root ==="
 	@rm -f disk.img
-	@# Créer un fichier vide de 64MB
-	@dd if=/dev/zero of=disk.img bs=1M count=64 status=none
+	@# 512 MiB : Chromium et ses ressources occupent environ 240 MiB stripped.
+	@dd if=/dev/zero of=disk.img bs=1M count=512 status=none
 	@# Formater en ext2 et copier le contenu de fs_root
 	@# -F forces to run on a file
 	@# -d copies content from directory
@@ -413,14 +442,13 @@ disk.img: fs_root
 	@echo "=== Disk image created: disk.img (EXT2) ==="
 
 verify-gui-image: disk.img verify-gui-staging
-	@tmp_gui=$$(mktemp); tmp_test=$$(mktemp); \
-		trap 'rm -f "$$tmp_gui" "$$tmp_test"' EXIT; \
+	@tmp_gui=$$(mktemp); \
+		trap 'rm -f "$$tmp_gui"' EXIT; \
 		debugfs -R "dump /bin/gui $$tmp_gui" disk.img >/dev/null 2>&1; \
-		debugfs -R "dump /bin/gui-test $$tmp_test" disk.img >/dev/null 2>&1; \
 		cmp -s src/userland/desktop_app "$$tmp_gui" || \
 			(echo "ERROR: disk.img /bin/gui is not the official desktop ELF"; exit 1); \
-		! cmp -s "$$tmp_gui" "$$tmp_test" || \
-			(echo "ERROR: disk.img /bin/gui incorrectly contains gui-test"; exit 1)
+		! debugfs -R "stat /bin/gui-test" disk.img 2>&1 | grep -q '^Inode:' || \
+			(echo "ERROR: disk.img still contains retired /bin/gui-test"; exit 1)
 	@echo "=== GUI disk image verified ==="
 
 # Debug avec QEMU (attend GDB sur port 1234)

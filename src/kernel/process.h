@@ -89,6 +89,10 @@ typedef struct process {
   char cwd[PROCESS_CWD_MAX]; /* Répertoire courant, canonique et absolu */
   file_descriptor_t fd_table[MAX_FD]; /* Table privée, descriptions partageables */
   shm_process_mapping_t shm_mappings[SHM_MAX_MAPPINGS];
+  /* Verrou SMP (IRQ-safe) protegeant vm_areas et les tables de pages associees.
+   * Ordre des verrous : process->vm_lock -> g_kheap_lock -> g_pmm_lock.
+   * Ne jamais dormir ni acquerir file_io_lock ni faire de uaccess sous vm_lock. */
+  spinlock_t vm_lock;
   struct vm_area *vm_areas;
   uint64_t tls_image_address;
   uint64_t tls_file_size;

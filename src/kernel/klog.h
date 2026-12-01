@@ -70,6 +70,8 @@ klog_level_t klog_get_level(void);
  * @param msg    Message à logger
  */
 void klog(klog_level_t level, const char* module, const char* msg);
+void klog_text(klog_level_t level, const char* module, const char* msg,
+               const char* suffix);
 
 /**
  * Log un message avec une valeur entière.

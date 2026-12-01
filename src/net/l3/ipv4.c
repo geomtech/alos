@@ -84,6 +84,12 @@ void ipv4_handle_packet(NetInterface* netif, ethernet_header_t* eth, uint8_t* da
         KLOG_ERROR_DEC("IPv4", "Invalid header length: ", header_len);
         return;
     }
+    int total_len = ntohs(ip->total_length);
+    if (total_len < header_len || total_len > len ||
+        (ntohs(ip->flags_fragment) & 0x3fff)) {
+        /* La pile ne réassemble pas les fragments IPv4. */
+        return;
+    }
     
     /* Obtenir notre IP depuis l'interface ou les globales */
     uint8_t my_ip[4];
@@ -117,7 +123,7 @@ void ipv4_handle_packet(NetInterface* netif, ethernet_header_t* eth, uint8_t* da
     
     /* Calculer le pointeur vers le payload */
     uint8_t* payload = data + header_len;
-    int payload_len = ntohs(ip->total_length) - header_len;
+    int payload_len = total_len - header_len;
     
     /* Dispatcher selon le protocole */
     switch (ip->protocol) {
@@ -142,7 +148,7 @@ void ipv4_handle_packet(NetInterface* netif, ethernet_header_t* eth, uint8_t* da
 /**
  * Envoie un paquet IPv4.
  */
-void ipv4_send_packet(NetInterface* netif, uint8_t* dest_mac, uint8_t* dest_ip, 
+bool ipv4_send_packet(NetInterface* netif, uint8_t* dest_mac, uint8_t* dest_ip,
                       uint8_t protocol, uint8_t* payload, int payload_len)
 {
     /* Buffer pour le paquet complet (Ethernet + IPv4 + payload) */
@@ -237,4 +243,5 @@ void ipv4_send_packet(NetInterface* netif, uint8_t* dest_mac, uint8_t* dest_ip,
     if (!sent) {
         KLOG_ERROR("IPv4", "Error: No network device!");
     }
+    return sent;
 }

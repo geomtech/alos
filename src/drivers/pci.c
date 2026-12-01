@@ -148,8 +148,7 @@ static void pci_check_device(uint8_t bus, uint8_t slot, uint8_t func) {
       (uint8_t)(pci_config_read_word(bus, slot, func, PCI_CLASS) >> 8);
   device->subclass =
       (uint8_t)(pci_config_read_word(bus, slot, func, PCI_SUBCLASS) & 0xFF);
-  device->prog_if =
-      (uint8_t)(pci_config_read_word(bus, slot, func, PCI_PROG_IF) & 0xFF);
+  device->prog_if = pci_config_read_byte(bus, slot, func, PCI_PROG_IF);
   device->revision =
       (uint8_t)(pci_config_read_word(bus, slot, func, PCI_REVISION_ID) & 0xFF);
 

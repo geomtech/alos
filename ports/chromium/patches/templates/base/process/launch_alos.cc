@@ -77,6 +77,10 @@ bool CaptureOutput(const std::vector<std::string>& argv, bool include_error,
 }
 }  // namespace
 
+void CheckPThreadStackMinIsSafe() {
+  static_assert(PTHREAD_STACK_MIN_CONST >= PTHREAD_STACK_MIN);
+}
+
 void CloseSuperfluousFds(const InjectiveMultimap& saved_map) {
   PCHECK(CloseDescriptorTable(saved_map));
 }

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <title>Chromium sur ALOS</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      color: #f4f8fa;
+      font: 18px Arial, sans-serif;
+      background: linear-gradient(135deg, #10263e, #1a4b5a);
+    }
+    main {
+      width: min(760px, 80vw);
+      padding: 48px;
+      text-align: center;
+      border: 1px solid #72d8cb;
+      border-radius: 18px;
+      background: #15293acc;
+    }
+    h1 { margin: 0 0 12px; font-size: 48px; }
+    form { display: flex; margin: 32px 0 20px; }
+    input, button { padding: 14px; border: 0; font: inherit; }
+    input { flex: 1; min-width: 0; border-radius: 10px 0 0 10px; }
+    button {
+      color: #10263e;
+      font-weight: bold;
+      cursor: pointer;
+      border-radius: 0 10px 10px 0;
+      background: #72d8cb;
+    }
+    a { color: #8be7db; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Chromium</h1>
+    <p>Bienvenue dans le navigateur d'ALOS.</p>
+    <form action="https://www.google.com/search">
+      <input name="q" autofocus placeholder="Rechercher sur Google">
+      <button type="submit">Rechercher</button>
+    </form>
+    <a href="https://www.google.com">Ouvrir Google</a>
+  </main>
+</body>
+</html>

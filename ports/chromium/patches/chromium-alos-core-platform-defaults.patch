@@ -1,0 +1,28 @@
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -1348,6 +1348,11 @@ component("net") {
+       "base/platform_mime_util_linux.cc",
+     ]
+   }
+ 
++  if (is_alos) {
++    # Use the same fallback for platforms without a system MIME registry.
++    sources += [ "base/platform_mime_util_fuchsia.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [
+diff --git a/third_party/blink/renderer/core/layout/build.gni b/third_party/blink/renderer/core/layout/build.gni
+--- a/third_party/blink/renderer/core/layout/build.gni
++++ b/third_party/blink/renderer/core/layout/build.gni
+@@ -711,7 +711,8 @@ if (is_android) {
+   ]
+ }
+ 
+-if (is_fuchsia) {
++if (is_fuchsia || is_alos) {
++  # Both platforms use the default toolkit-independent layout theme.
+   blink_core_sources_layout += [ "layout_theme_fuchsia.cc" ]
+ }
+ 

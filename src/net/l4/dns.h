@@ -10,13 +10,13 @@
  * ======================================== */
 
 #define DNS_PORT            53
+#define DNS_CLIENT_PORT     12345
 #define DNS_HEADER_SIZE     12
 #define DNS_MAX_NAME_LEN    255
 #define DNS_MAX_PACKET_SIZE 512
 
 /* Cache DNS */
-#define DNS_CACHE_SIZE      16
-#define DNS_CACHE_DEFAULT_TTL 300   /* 5 minutes */
+#define DNS_CACHE_SIZE      64
 
 /* Types d'enregistrement DNS */
 #define DNS_TYPE_A          1       /* Host address (IPv4) */
@@ -73,8 +73,7 @@ typedef struct {
     char hostname[DNS_MAX_NAME_LEN + 1];
     uint8_t ip[4];
     char cname[DNS_MAX_NAME_LEN + 1];
-    uint32_t ttl;
-    uint32_t timestamp;
+    uint64_t expires_at;
     uint8_t record_type;
     bool valid;
 } dns_cache_entry_t;
@@ -99,13 +98,13 @@ void dns_init(uint32_t dns_server);
 int dns_encode_name(uint8_t* buffer, const char* hostname);
 void dns_send_query(const char* hostname);
 void dns_send_reverse_query(const uint8_t* ip);
-void dns_handle_packet(uint8_t* data, int len);
+void dns_handle_packet(const uint8_t source_ip[4], uint8_t* data, int len);
 bool dns_is_pending(void);
 bool dns_get_result(uint8_t* out_ip);
 bool dns_get_reverse_result(char* out_name, int max_len);
 bool dns_get_cname(char* out_cname, int max_len);
 
-/* Resolution A IPv4 serialisee. timeout_ms=0 signifie attente sans limite. */
+/* Résolution A IPv4 concurrente. timeout_ms=0 signifie attente sans limite. */
 int dns_resolve_ipv4(const char* hostname, uint8_t out_ip[4], uint32_t timeout_ms);
 
 /* Cache DNS */

@@ -10,6 +10,38 @@
 
 static int failures;
 #define CHECK(x) do { if (!(x)) { printf("socket-test FAIL line %d: %s errno=%d\n", __LINE__, #x, errno); ++failures; } } while (0)
+
+static void check_ephemeral_ports(void) {
+    int first = socket(AF_INET, SOCK_STREAM, 0);
+    int second = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(first >= 0 && second >= 0);
+    if (first < 0 || second < 0) goto done;
+    struct sockaddr_in a = {0}, b = {0};
+    a.sin_family = b.sin_family = AF_INET;
+    socklen_t n = sizeof(a);
+    CHECK(bind(first, (struct sockaddr *)&a, sizeof(a)) == 0);
+    CHECK(getsockname(first, (struct sockaddr *)&a, &n) == 0);
+    CHECK(bind(second, (struct sockaddr *)&b, sizeof(b)) == 0);
+    n = sizeof(b);
+    CHECK(getsockname(second, (struct sockaddr *)&b, &n) == 0);
+    CHECK(ntohs(a.sin_port) >= 49152 && ntohs(b.sin_port) >= 49152 &&
+          a.sin_port != b.sin_port);
+    CHECK(close(first) == 0);
+    first = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(first >= 0);
+    if (first >= 0) {
+        struct sockaddr_in c = {0};
+        c.sin_family = AF_INET;
+        CHECK(bind(first, (struct sockaddr *)&c, sizeof(c)) == 0);
+        n = sizeof(c);
+        CHECK(getsockname(first, (struct sockaddr *)&c, &n) == 0);
+        CHECK(c.sin_port != a.sin_port && c.sin_port != b.sin_port);
+    }
+done:
+    if (first >= 0) CHECK(close(first) == 0);
+    if (second >= 0) CHECK(close(second) == 0);
+}
+
 int main(void) {
     struct in_addr ip;
     char text[INET6_ADDRSTRLEN];
@@ -36,7 +68,8 @@ int main(void) {
     }
     CHECK(getaddrinfo("invalid.host","443",&hint,&list) == EAI_NONAME && !list);
     CHECK(socket(AF_UNIX,SOCK_STREAM,0) == -1 && errno == EAFNOSUPPORT);
-    CHECK(socket(AF_INET,SOCK_DGRAM,0) == -1 && errno == EPROTONOSUPPORT);
+    CHECK(socket(AF_INET,SOCK_DGRAM,IPPROTO_TCP) == -1 && errno == EPROTONOSUPPORT);
+    check_ephemeral_ports();
     int fd = socket(AF_INET,SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,0);
     CHECK(fd >= 0);
     if (fd >= 0) {

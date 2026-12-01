@@ -3,6 +3,7 @@
 #include "../arch/x86_64/idt.h"
 #include "../arch/x86_64/io.h"
 #include "../fs/file.h"
+#include "../fs/file_lock.h"
 #include "../fs/vfs.h"
 #include "../include/string.h"
 #include "../include/mman.h"
@@ -22,6 +23,10 @@
 #include "../shell/shell.h"
 #include "console.h"
 #include "display.h"
+#include "../drivers/gpu/gpu.h"
+#include "../include/gpu_abi.h"
+#include "../include/net_abi.h"
+#include "../net/core/netdev.h"
 #include "ipc.h"
 #include "keyboard.h"
 #include "input.h"
@@ -43,6 +48,7 @@
 #include "native_epoll.h"
 #include "posix_file.h"
 #include "entropy.h"
+#include "../arch/x86_64/smp.h"
 
 /* Macro pour activer/désactiver les interruptions */
 static inline void enable_interrupts(void) { __asm__ volatile("sti"); }
@@ -62,16 +68,8 @@ static int copy_absolute_user_path(const char *path, char **storage,
                                   const char **resolved) {
   char *paths = kmalloc(2 * VFS_MAX_PATH);
   if (!paths) return -ENOMEM;
-  size_t length;
-  int error = 0;
-  for (length = 0; length < VFS_MAX_PATH; ++length) {
-    if (!path || copy_from_user(&paths[length], path + length, 1)) {
-      error = -EFAULT;
-      break;
-    }
-    if (!paths[length]) break;
-  }
-  if (!error && length == VFS_MAX_PATH) error = -ENAMETOOLONG;
+  int error = copy_string_from_user(paths, path, VFS_MAX_PATH);
+  size_t length = error ? 0 : strlen(paths);
   if (!error && !length) error = -ENOENT;
   const char *absolute = paths;
   if (!error && paths[0] != '/') {
@@ -385,8 +383,9 @@ static int64_t sys_read(int fd, void *buffer, uint64_t count) {
  * SYS_GETPID (20) - Obtenir le PID du processus courant
  */
 static int sys_getpid(void) {
-  if (current_process != NULL) {
-    return current_process->pid;
+  process_t *proc = process_current();
+  if (proc != NULL) {
+    return proc->pid;
   }
   return -1;
 }
@@ -717,6 +716,105 @@ static int sys_meminfo(meminfo_t *info) {
 
 /* Helper externe depuis kernel.c */
 extern struct limine_framebuffer *kernel_get_primary_framebuffer(void);
+
+/* SYS_NET_IFACE_INFO (330) : decrit l'interface d'index `index` (base 0). */
+static uint32_t netif_to_net_order(uint32_t host) {
+  return ((host & 0xffu) << 24) | ((host & 0xff00u) << 8) |
+         ((host >> 8) & 0xff00u) | (host >> 24);
+}
+
+static int sys_net_iface_info(uint64_t index, alos_netif_info_t *user_info) {
+  if (!user_info || !user_range_valid(user_info, sizeof(*user_info), true))
+    return -EFAULT;
+  NetInterface *netif = netif_get_default();
+  for (uint64_t i = 0; netif && i < index; i++) netif = netif->next;
+  if (!netif) return -ENOENT;
+  alos_netif_info_t info;
+  memset(&info, 0, sizeof(info));
+  memcpy(info.name, netif->name, sizeof(info.name) - 1);
+  memcpy(info.mac, netif->mac_addr, sizeof(info.mac));
+  info.mtu = 1500;
+  info.index = (uint32_t)index + 1;
+  if (netif->flags & NETIF_FLAG_UP) info.flags |= ALOS_NETIF_UP;
+  if (netif->flags & NETIF_FLAG_RUNNING) info.flags |= ALOS_NETIF_RUNNING;
+  if (netif->flags & NETIF_FLAG_DHCP) info.flags |= ALOS_NETIF_DHCP;
+  info.flags |= ALOS_NETIF_BROADCAST;
+  info.ipv4 = netif_to_net_order(netif->ip_addr);
+  info.netmask = netif_to_net_order(netif->netmask);
+  info.gateway = netif_to_net_order(netif->gateway);
+  info.dns = netif_to_net_order(netif->dns_server);
+  return copy_to_user(user_info, &info, sizeof(info)) ? -EFAULT : 0;
+}
+
+/* SYS_GPU_MAP (320) : mappe la surface scanout du GPU actif dans le display owner. */
+static int sys_gpu_map(alos_gpu_info_t *user_info) {
+  process_t *proc = process_current();
+  if (!user_info || !proc || !proc->pml4 || !display_is_owner(proc->pid) ||
+      !user_range_valid(user_info, sizeof(*user_info), true)) return -EPERM;
+  gpu_device_t *gpu = gpu_get_active();
+  if (!gpu) return -ENODEV;
+  uint64_t size = (uint64_t)gpu->surface.pitch * gpu->surface.height;
+  uint64_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+  page_directory_t *dir = (page_directory_t *)proc->pml4;
+  for (uint64_t i = 0; i < pages; i++) {
+    uint64_t phys = gpu->surface.phys + i * PAGE_SIZE;
+    if (vmm_map_page_in_dir(dir, phys, USER_GPU_BASE + i * PAGE_SIZE,
+                            PAGE_USER | PAGE_RW | PAGE_PRESENT | PAGE_NX) != 0)
+      return -ENOMEM;
+  }
+  alos_gpu_info_t info = {.addr = USER_GPU_BASE, .size = size,
+      .width = gpu->surface.width, .height = gpu->surface.height,
+      .pitch = gpu->surface.pitch, .format = gpu->surface.format};
+  return copy_to_user(user_info, &info, sizeof(info)) ? -EFAULT : 0;
+}
+
+/* SYS_GPU_FLUSH (321) : x, y, largeur, hauteur. */
+static int sys_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  process_t *proc = process_current();
+  if (!proc || !display_is_owner(proc->pid)) return -EPERM;
+  return gpu_flush(x, y, w, h);
+}
+
+/* SYS_GPU_QUERY (322) : capacites du pilote actif, independant du pilote. */
+static long sys_sched_cpu(uint64_t op, uint64_t arg) {
+  thread_t *t = thread_current();
+  switch (op) {
+  case 0:
+    return smp_sched_cpu_count();
+  case 1:
+    return smp_cpu_detected_count();
+  case 2:
+    return t ? t->smp_entry_cpu : 0;
+  case 3: {
+    uint32_t mask = (uint32_t)arg;
+    if (t == NULL || arg > 0xFFFFFFFFULL || (mask & smp_sched_cpu_mask()) == 0)
+      return -EINVAL;
+    t->cpu_affinity = mask;
+    return 0;
+  }
+  case 4:
+    return t ? (long)(t->cpu_affinity & smp_sched_cpu_mask()) : -EINVAL;
+  case 5:
+  case 6:
+  case 7:
+  case 8:
+  case 9:
+  case 10:
+    return arg < SMP_MAX_CPUS ? (long)smp_cpu_stat((uint32_t)arg, (int)(op - 5))
+                              : -EINVAL;
+  default:
+    return -EINVAL;
+  }
+}
+
+static int sys_gpu_query(alos_gpu_caps_t *user_caps) {
+  alos_gpu_caps_t caps;
+  if (!user_caps || !user_range_valid(user_caps, sizeof(*user_caps), true))
+    return -EFAULT;
+  int error = gpu_query(&caps);
+  if (error) return error;
+  return copy_to_user(user_caps, &caps, sizeof(caps)) ? -EFAULT : 0;
+}
 
 /**
  * SYS_GET_FRAMEBUFFER (110) - Obtenir les infos et mapper le framebuffer
@@ -1334,17 +1432,11 @@ static int sys_resolve_ipv4(const char *user_hostname, uint8_t *user_address) {
     return -EFAULT;
 
   char hostname[DNS_MAX_NAME_LEN + 1];
-  size_t length = 0;
-  for (; length < DNS_MAX_NAME_LEN; ++length) {
-    if (copy_from_user(&hostname[length], user_hostname + length, 1))
-      return -EFAULT;
-    if (!hostname[length]) break;
-  }
-  if (length == DNS_MAX_NAME_LEN) return -ENAMETOOLONG;
-  if (!length) return -EINVAL;
+  int result = copy_string_from_user(hostname, user_hostname, sizeof(hostname));
+  if (result) return result;
 
   uint8_t address[4];
-  int result = dns_resolve_ipv4(hostname, address, 5000);
+  result = dns_resolve_ipv4(hostname, address, 5000);
   if (result) return result;
   return copy_to_user(user_address, address, sizeof(address)) ? -EFAULT : 0;
 }
@@ -1485,13 +1577,17 @@ static int sys_spawn_wait(const char *path, int argc, char **argv);
  * @return Current/New program break on success, -1 on failure
  */
 static void *sys_brk(void *addr) {
-  process_t *proc = current_process;
+  process_t *proc = process_current();
   if (!proc)
     return (void *)-1;
 
+  uint64_t vm_flags = spinlock_irqsave(&proc->vm_lock);
+
   /* If addr is NULL or 0, just return current break */
   if (addr == NULL || addr == 0) {
-    return (void *)proc->heap_brk;
+    uint64_t cur = proc->heap_brk;
+    spinlock_irqrestore(&proc->vm_lock, vm_flags);
+    return (void *)cur;
   }
 
   uint64_t new_brk = (uint64_t)addr;
@@ -1499,6 +1595,7 @@ static void *sys_brk(void *addr) {
 
   /* Validate range - cannot shrink below heap_start */
   if (new_brk < proc->heap_start) {
+    spinlock_irqrestore(&proc->vm_lock, vm_flags);
     return (void *)-1;
   }
 
@@ -1508,9 +1605,6 @@ static void *sys_brk(void *addr) {
 
   if (new_brk > old_brk) {
     /* Expanding heap */
-    KLOG_DEBUG_HEX("SYSCALL", "sys_brk expand to ", new_brk);
-
-    /* Check if we need to allocate new pages */
     if (new_page_aligned > old_page_aligned) {
       uint64_t pages_needed = (new_page_aligned - old_page_aligned) / PAGE_SIZE;
 
@@ -1519,6 +1613,7 @@ static void *sys_brk(void *addr) {
 
         /* Check safety limit (e.g. dont overwrite stack 2GB limit) */
         if (virt >= USER_FRAMEBUFFER_BASE) {
+          spinlock_irqrestore(&proc->vm_lock, vm_flags);
           KLOG_ERROR("SYSCALL", "sys_brk: Heap/Stack collision");
           return (void *)-1;
         }
@@ -1526,58 +1621,273 @@ static void *sys_brk(void *addr) {
         /* Allocate physical page */
         void *phys_virt = pmm_alloc_block();
         if (!phys_virt) {
-          /* Out of memory - should rollback here but for V1 simple fail */
+          spinlock_irqrestore(&proc->vm_lock, vm_flags);
           KLOG_ERROR("SYSCALL", "sys_brk: OOM");
           return (void *)-1;
         }
 
-        /* Convert to physical address */
+        /* Zero BEFORE mapping so no other CPU can observe unzeroed memory. */
+        memset(phys_virt, 0, PAGE_SIZE);
         uint64_t phys = pmm_virt_to_phys(phys_virt);
 
         /* Map page in the PROCESS's page directory, not kernel's */
         if (vmm_map_page_in_dir((page_directory_t *)proc->pml4, phys, virt,
                                 PAGE_USER | PAGE_RW | PAGE_PRESENT |
                                     PAGE_OWNED) != 0) {
-          KLOG_ERROR("SYSCALL", "sys_brk: Failed to map page");
           pmm_free_block(phys_virt);
+          spinlock_irqrestore(&proc->vm_lock, vm_flags);
+          KLOG_ERROR("SYSCALL", "sys_brk: Failed to map page");
           return (void *)-1;
         }
         process_note_resident_pages(proc, 1);
-
-        /* Zero out new memory for security
-         * We need to zero it in the process's address space, not kernel's.
-         * Since we're in kernel mode with the process's CR3 active (during
-         * syscall), we can access it directly, OR use vmm_copy_to_dir for
-         * safety.
-         */
-        static uint8_t zero_page[PAGE_SIZE] = {0};
-        if (vmm_copy_to_dir((page_directory_t *)proc->pml4, virt, zero_page,
-                            PAGE_SIZE) != 0) {
-          KLOG_ERROR("SYSCALL", "sys_brk: Failed to zero page");
-          /* Continue anyway, just a warning */
-        }
       }
     }
   } else {
-    /* Shrinking heap (optional optimization) */
-    /* For V1, we can just update the pointer or actually free pages */
-    KLOG_DEBUG_HEX("SYSCALL", "sys_brk shrink to ", new_brk);
-
+    /* Shrinking heap */
     if (new_page_aligned < old_page_aligned) {
-      uint64_t pages_to_free =
-          (old_page_aligned - new_page_aligned) / PAGE_SIZE;
       uint64_t released =
           vmm_resident_pages((page_directory_t *)proc->pml4, new_page_aligned,
                              old_page_aligned);
       vmm_update_range((page_directory_t *)proc->pml4, new_page_aligned,
                        old_page_aligned, 0, true);
       process_note_resident_pages(proc, -(int64_t)released);
-      (void)pages_to_free;
     }
   }
 
   proc->heap_brk = new_brk;
+  spinlock_irqrestore(&proc->vm_lock, vm_flags);
   return (void *)new_brk;
+}
+
+static bool sys_brk_try_ap(void *addr, uint64_t *out_result) {
+  process_t *proc = process_current();
+  if (!proc || !proc->pml4 || !out_result) return false;
+
+  if (!spinlock_trylock(&proc->vm_lock)) return false;
+
+  if (addr == NULL) {
+    *out_result = proc->heap_brk;
+    spinlock_unlock(&proc->vm_lock);
+    return true;
+  }
+
+  uint64_t new_brk = (uint64_t)addr;
+  uint64_t old_brk = proc->heap_brk;
+  if (new_brk < proc->heap_start) {
+    spinlock_unlock(&proc->vm_lock);
+    *out_result = (uint64_t)-1;
+    return true;
+  }
+
+  uint64_t old_page_aligned = PAGE_ALIGN_UP(old_brk);
+  uint64_t new_page_aligned = PAGE_ALIGN_UP(new_brk);
+
+  /* Réduction de pages => vmm_update_range / TLB shootdown : déléguer au BSP. */
+  if (new_page_aligned < old_page_aligned) {
+    spinlock_unlock(&proc->vm_lock);
+    return false;
+  }
+
+  if (new_page_aligned > old_page_aligned) {
+    uint64_t pages_needed = (new_page_aligned - old_page_aligned) / PAGE_SIZE;
+    if (pages_needed > 16 || new_page_aligned > USER_FRAMEBUFFER_BASE) {
+      spinlock_unlock(&proc->vm_lock);
+      return false;
+    }
+    void *blocks[16];
+    uint64_t allocated = 0;
+    for (uint64_t i = 0; i < pages_needed; i++) {
+      blocks[i] = pmm_alloc_block();
+      if (!blocks[i]) {
+        for (uint64_t j = 0; j < allocated; j++) pmm_free_block(blocks[j]);
+        spinlock_unlock(&proc->vm_lock);
+        return false;
+      }
+      allocated++;
+    }
+    for (uint64_t i = 0; i < pages_needed; i++) {
+      uint64_t virt = old_page_aligned + i * PAGE_SIZE;
+      memset(blocks[i], 0, PAGE_SIZE);
+      uint64_t phys = pmm_virt_to_phys(blocks[i]);
+      if (vmm_map_page_in_dir((page_directory_t *)proc->pml4, phys, virt,
+                              PAGE_USER | PAGE_RW | PAGE_PRESENT |
+                                  PAGE_OWNED) != 0) {
+        /* Garder les pages déjà mappées cohérentes dans heap_brk et déléguer
+         * le reste au BSP. */
+        proc->heap_brk = virt;
+        for (uint64_t j = i; j < pages_needed; j++) pmm_free_block(blocks[j]);
+        spinlock_unlock(&proc->vm_lock);
+        return false;
+      }
+      process_note_resident_pages(proc, 1);
+    }
+  }
+
+  proc->heap_brk = new_brk;
+  spinlock_unlock(&proc->vm_lock);
+  *out_result = new_brk;
+  return true;
+}
+
+bool syscall_try_ap_fast(struct interrupt_frame *frame) {
+  if (!frame) return false;
+  uint32_t syscall_num = (uint32_t)frame->rax;
+
+  switch (syscall_num) {
+  case SYS_GETPID: {
+    process_t *proc = process_current();
+    frame->rax = proc ? (uint64_t)(int64_t)proc->pid : (uint64_t)-1;
+    return true;
+  }
+
+  case SYS_GETTID: {
+    thread_t *t = thread_current();
+    frame->rax = t ? (uint64_t)t->tid : 0;
+    return true;
+  }
+
+  case SYS_GET_FS:
+    frame->rax = thread_current()->fs_base;
+    return true;
+
+  case SYS_ERRNO_LOCATION: {
+    thread_t *t = thread_current();
+    if (!t->errno_address) return false;
+    frame->rax = t->errno_address;
+    return true;
+  }
+
+  case SYS_GET_MICROSECONDS:
+    frame->rax = (uint64_t)((uint32_t)timer_get_uptime_ms() * 1000U);
+    return true;
+
+  case SYS_CLOCK_GETTIME: {
+    uint64_t ms;
+    if (frame->rdi == CLOCK_MONOTONIC || frame->rdi == CLOCK_BOOTTIME ||
+        frame->rdi == CLOCK_MONOTONIC_RAW ||
+        frame->rdi == CLOCK_MONOTONIC_COARSE) {
+      ms = timer_get_uptime_ms();
+    } else if (frame->rdi == CLOCK_REALTIME ||
+               frame->rdi == CLOCK_REALTIME_COARSE) {
+      ms = timer_get_realtime_ms();
+    } else if (frame->rdi == CLOCK_THREAD_CPUTIME_ID) {
+      ms = thread_get_cpu_time_ms(thread_current());
+    } else {
+      frame->rax = (uint64_t)(int64_t)-EINVAL;
+      return true;
+    }
+    struct timespec time = {(int64_t)(ms / 1000),
+                            (int64_t)(ms % 1000) * 1000000};
+    if (copy_to_user_nofault((void *)frame->rsi, &time, sizeof(time)) != 0)
+      return false; /* page non mappée/COW/invalide : déléguer au BSP */
+    frame->rax = 0;
+    return true;
+  }
+
+  case SYS_SCHED_CPU: {
+    uint64_t op = frame->rdi;
+    uint64_t arg = frame->rsi;
+    thread_t *t = thread_current();
+    switch (op) {
+    case 0:
+      frame->rax = (uint64_t)smp_sched_cpu_count();
+      return true;
+    case 1:
+      frame->rax = (uint64_t)smp_cpu_detected_count();
+      return true;
+    case 2:
+      frame->rax = (uint64_t)smp_this_cpu_id();
+      return true;
+    case 3:
+      /* Changement d'affinité : déléguer au BSP pour migrer si besoin. */
+      return false;
+    case 4:
+      frame->rax = t ? (uint64_t)(long)(t->cpu_affinity & smp_sched_cpu_mask())
+                     : (uint64_t)(long)-EINVAL;
+      return true;
+    case 5:
+    case 6:
+    case 7:
+    case 8:
+    case 9:
+    case 10:
+      frame->rax = arg < SMP_MAX_CPUS
+                       ? (uint64_t)(long)smp_cpu_stat((uint32_t)arg,
+                                                      (int)(op - 5))
+                       : (uint64_t)(long)-EINVAL;
+      return true;
+    default:
+      frame->rax = (uint64_t)(long)-EINVAL;
+      return true;
+    }
+  }
+
+  case SYS_FUTEX_WAKE: {
+    uint32_t *addr = (uint32_t *)frame->rdi;
+    int count = (int)frame->rsi;
+    if (((uint64_t)addr & 3) || count < 0) {
+      frame->rax = (uint64_t)(int64_t)-EINVAL;
+      return true;
+    }
+    if (!user_range_present(addr, sizeof(*addr), false)) return false;
+    int woke = futex_wake_private_ap(addr, count);
+    if (woke > 0) smp_kick_bsp();
+    frame->rax = (uint64_t)(int64_t)woke;
+    return true;
+  }
+
+  case SYS_FUTEX_WAIT: {
+    uint32_t *addr = (uint32_t *)frame->rdi;
+    uint32_t expected = (uint32_t)frame->rsi;
+    if ((uint64_t)addr & 3) {
+      frame->rax = (uint64_t)(int64_t)-EINVAL;
+      return true;
+    }
+    uint32_t value = 0;
+    if (copy_from_user_nofault(&value, addr, sizeof(value)) != 0) return false;
+    if (value != expected) {
+      frame->rax = (uint64_t)(int64_t)-11; /* EAGAIN */
+      return true;
+    }
+    /* Bloquer sur la wait queue : déléguer au BSP. */
+    return false;
+  }
+
+  case SYS_MMAP: {
+    int flags = (int)frame->r10;
+    if ((flags & MAP_ANONYMOUS) && (flags & MAP_PRIVATE) &&
+        !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE))) {
+      int64_t res = 0;
+      if (vm_try_ap_mmap_anon(process_current(), frame->rdi, frame->rsi,
+                              (int)frame->rdx, flags, &res)) {
+        frame->rax = (uint64_t)res;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  case SYS_BRK: {
+    uint64_t res = 0;
+    if (sys_brk_try_ap((void *)frame->rdi, &res)) {
+      frame->rax = res;
+      return true;
+    }
+    return false;
+  }
+
+  case SYS_MPROTECT: {
+    int result;
+    if (!vm_try_ap_mprotect(process_current(), frame->rdi, frame->rsi,
+                            (int)frame->rdx, &result))
+      return false;
+    frame->rax = (uint64_t)(int64_t)result;
+    return true;
+  }
+
+  default:
+    return false;
+  }
 }
 
 
@@ -1755,8 +2065,12 @@ void syscall_dispatcher(syscall_regs_t *regs) {
     result = sys_lseek((int)regs->rdi, (int64_t)regs->rsi, (int)regs->rdx);
     break;
   case SYS_FCNTL:
-    result = file_table_fcntl(current_fd_table(), (int)regs->rdi,
-                              (int)regs->rsi, (int)regs->rdx);
+    if (file_lock_is_command((int)regs->rsi))
+      result = file_lock_fcntl(current_fd_table(), (int)regs->rdi,
+                               (int)regs->rsi, regs->rdx);
+    else
+      result = file_table_fcntl(current_fd_table(), (int)regs->rdi,
+                                (int)regs->rsi, (int)regs->rdx);
     break;
   case SYS_DUP:
     result = file_table_dup(current_fd_table(), (int)regs->rdi);
@@ -1791,6 +2105,9 @@ void syscall_dispatcher(syscall_regs_t *regs) {
 
   case SYS_GETTID:
     result = thread_get_tid();
+    break;
+  case SYS_SCHED_CPU:
+    result = sys_sched_cpu(regs->rdi, regs->rsi);
     break;
   case SYS_ISATTY: {
     open_file_description_t *description = current_fd_get((int)regs->rdi);
@@ -2045,6 +2362,23 @@ void syscall_dispatcher(syscall_regs_t *regs) {
     result = sys_httpd((int)regs->rdi, (int)regs->rsi);
     break;
 
+  case SYS_GPU_MAP:
+    result = sys_gpu_map((alos_gpu_info_t *)regs->rdi);
+    break;
+
+  case SYS_GPU_FLUSH:
+    result = sys_gpu_flush((uint32_t)regs->rdi, (uint32_t)regs->rsi,
+                           (uint32_t)regs->rdx, (uint32_t)regs->r10);
+    break;
+
+  case SYS_NET_IFACE_INFO:
+    result = sys_net_iface_info(regs->rdi, (alos_netif_info_t *)regs->rsi);
+    break;
+
+  case SYS_GPU_QUERY:
+    result = sys_gpu_query((alos_gpu_caps_t *)regs->rdi);
+    break;
+
   case SYS_GET_FRAMEBUFFER:
     result = sys_get_framebuffer((framebuffer_info_t *)regs->rdi);
     break;
@@ -2210,8 +2544,9 @@ void syscall_init(void) {
    * Pour permettre l'appel depuis Ring 3, on utilise 0xEE (DPL=3)
    * IST=0 pour utiliser la stack normale */
   idt_set_gate(0x80, (uint64_t)syscall_handler_asm, 0x08, 0xEE, 0);
+  syscall_init_msr();
 
-  KLOG_INFO("SYSCALL", "INT 0x80 registered (DPL=3)");
+  KLOG_INFO("SYSCALL", "INT 0x80 registered (DPL=3) + SYSCALL/SYSRET enabled");
   ipc_init();
   display_init();
   KLOG_INFO("SYSCALL", "Syscall interface ready!");
@@ -2274,8 +2609,6 @@ static bool has_zombie_child(void *context) {
  * @return PID du processus terminé, 0 si WNOHANG et non terminé, ou -1 si erreur
  */
 static int sys_waitpid(int pid, int *status, int options) {
-  KLOG_INFO("SYSCALL", "sys_waitpid called");
-  KLOG_INFO_DEC("SYSCALL", "  pid: ", pid);
   return process_waitpid(pid, status, options);
 }
 
@@ -2323,11 +2656,6 @@ static int sys_spawn_wait(const char *path, int argc, char **argv) {
  * @return TID du nouveau thread si succès, -1 si erreur
  */
 static int sys_create_thread(void *entry, void *stack, void *arg) {
-  KLOG_INFO("SYSCALL", "sys_create_thread called");
-  KLOG_INFO_HEX("SYSCALL", "  entry: ", (uint64_t)entry);
-  KLOG_INFO_HEX("SYSCALL", "  stack: ", (uint64_t)stack);
-  KLOG_INFO_HEX("SYSCALL", "  arg: ", (uint64_t)arg);
-
   /* 1. Récupérer le processus parent via current_process */
   process_t *proc = current_process;
   if (proc == NULL) {
@@ -2346,8 +2674,6 @@ static int sys_create_thread(void *entry, void *stack, void *arg) {
     KLOG_ERROR("SYSCALL", "sys_create_thread: failed to allocate kernel stack");
     return -1;
   }
-
-  KLOG_INFO_HEX("SYSCALL", "  kernel_stack: ", (uint64_t)kernel_stack);
 
   /* 3. Créer le thread user via thread_create_user */
   thread_t *new_thread = thread_create_user(
@@ -2372,9 +2698,8 @@ static int sys_create_thread(void *entry, void *stack, void *arg) {
   proc->thread_list = new_thread;
   proc->thread_count++;
 
-  KLOG_INFO_DEC("SYSCALL", "sys_create_thread: created thread TID ",
-                new_thread->tid);
-
-  /* 4. Retourner le TID du nouveau thread */
-  return (int)new_thread->tid;
+  uint32_t tid = new_thread->tid;
+  KLOG_DEBUG_DEC("SYSCALL", "Created user thread TID: ", tid);
+  scheduler_enqueue_user(new_thread);
+  return (int)tid;
 }

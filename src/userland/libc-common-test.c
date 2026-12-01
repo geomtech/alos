@@ -163,6 +163,44 @@ static void check_sign_math(void) {
   CHECK(bits(sign32(from_bits(qnan32), -1)) == (qnan32 | 0x80000000u));
 }
 
+static void check_error_messages(void) {
+  char buffer[64];
+  CHECK(strerror_r(ENAMETOOLONG, buffer, sizeof(buffer)) == 0 &&
+        strcmp(buffer, "File name too long") == 0);
+  CHECK(strerror_r(ENOPROTOOPT, buffer, sizeof(buffer)) == 0 &&
+        strcmp(buffer, "Protocol not available") == 0);
+  CHECK(strerror_r(EPROTONOSUPPORT, buffer, sizeof(buffer)) == 0 &&
+        strcmp(buffer, "Protocol not supported") == 0);
+  CHECK(strerror_r(-1, buffer, sizeof(buffer)) == EINVAL);
+  CHECK(strerror_r(ENAMETOOLONG, buffer, 1) == ERANGE);
+}
+
+/* Aucune ecriture au-dela des n octets (strncpy) ou du NUL final (strncat) :
+   ICU copie dans des tampons de pile exactement dimensionnes. */
+static void check_bounded_copies(void) {
+  char *(*volatile copy)(char *, const char *, size_t) = strncpy;
+  char *(*volatile append)(char *, const char *, size_t) = strncat;
+  char buffer[8];
+  memset(buffer, 'X', sizeof(buffer));
+  CHECK(copy(buffer, "ab", 4) == buffer &&
+        memcmp(buffer, "ab\0\0XXXX", 8) == 0);
+  memset(buffer, 'X', sizeof(buffer));
+  CHECK(copy(buffer, "abcdef", 3) == buffer &&
+        memcmp(buffer, "abcXXXXX", 8) == 0);
+  memset(buffer, 'X', sizeof(buffer));
+  CHECK(copy(buffer, "abc", 3) == buffer &&
+        memcmp(buffer, "abcXXXXX", 8) == 0);
+  memset(buffer, 'X', sizeof(buffer));
+  CHECK(copy(buffer, "", 0) == buffer && buffer[0] == 'X');
+  memset(buffer, 'X', sizeof(buffer));
+  buffer[0] = 'a';
+  buffer[1] = '\0';
+  CHECK(append(buffer, "b", 4) == buffer &&
+        memcmp(buffer, "ab\0XXXXX", 8) == 0);
+  CHECK(append(buffer, "cdef", 2) == buffer &&
+        memcmp(buffer, "abcd\0XXX", 8) == 0);
+}
+
 static void check_atol(void) {
   CHECK(atol(" \t\n\r\v\f-123tail") == -123);
   CHECK(atol("+456!") == 456);
@@ -286,9 +324,18 @@ static void check_sqrt_rewind(void) {
 }
 
 int main(void) {
+  const char text[] = "icu";
+  const char empty[] = "";
+  char *(*volatile find_char)(const char *, int) = strchr;
+  CHECK(find_char(text, '\0') == text + 3);
+  CHECK(find_char(empty, '\0') == empty);
+  CHECK(find_char(text, 'c') == text + 1);
+  CHECK(find_char(text, 'x') == NULL);
   check_expf();
   check_atan2();
   check_sign_math();
+  check_error_messages();
+  check_bounded_copies();
   check_atol();
   check_output();
   check_sqrt_rewind();

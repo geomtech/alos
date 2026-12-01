@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/display.h>
+#include <sys/gpu.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/wait.h>
@@ -106,6 +107,9 @@ static void handle_message(desktop_client_t *client,
     response.header.request_id = wire.header.request_id;
     response.header.window_id = window->id;
     (void)send_wire(client, &response);
+    if (window->focused) {
+      (void)desktop_send_event(window, GUI_EVENT_FOCUS, 0, 0, 0, 0, 0);
+    }
     break;
   }
 
@@ -143,6 +147,7 @@ static void handle_message(desktop_client_t *client,
     window->surface_width = wire.body.surface.width;
     window->surface_height = wire.body.surface.height;
     window->surface_stride = wire.body.surface.stride;
+    window->surface_presented = false;
     desktop_mark_dirty();
     (void)desktop_send_event(window, GUI_EVENT_PAINT, 0, 0, 0, 0, 0);
     break;
@@ -155,7 +160,8 @@ static void handle_message(desktop_client_t *client,
       send_error(client, wire.header.request_id, -11);
       return;
     }
-    desktop_mark_dirty();
+    window->surface_presented = true;
+    desktop_present_window_rect(window, wire.body.present.damage);
     break;
 
   case GUI_MSG_DESTROY_WINDOW:
@@ -259,10 +265,18 @@ static void process_input(void) {
 
 static void reap_children(void) {
   if (g_desktop.child_count == 0) return;
+  static uint32_t poll_divider = 0;
+  if ((++poll_divider & 31U) != 0) return;
   int status;
   for (;;) {
     pid_t child = waitpid(-1, &status, WNOHANG);
     if (child > 0) {
+      for (int i = 0; i < DESKTOP_MAX_WINDOWS; i++) {
+        if (g_desktop.windows[i].used &&
+            g_desktop.windows[i].owner_pid == child) {
+          desktop_destroy_window(&g_desktop.windows[i]);
+        }
+      }
       g_desktop.child_count--;
       if (g_desktop.child_count == 0) break;
       continue;
@@ -288,8 +302,28 @@ int main(int argc, char **argv) {
   }
 
   framebuffer_info_t framebuffer;
-  if (syscall1(SYS_GET_FRAMEBUFFER, (long)&framebuffer) != 0 ||
-      desktop_render_init(&framebuffer) != 0) {
+  alos_gpu_info_t gpu;
+  if (gpu_map(&gpu) == 0 && gpu.format == ALOS_GPU_FORMAT_B8G8R8X8) {
+    /* virtio-gpu 2D present : le desktop dessine dans sa surface puis flushe. */
+    memset(&framebuffer, 0, sizeof(framebuffer));
+    framebuffer.addr = gpu.addr;
+    framebuffer.width = gpu.width;
+    framebuffer.height = gpu.height;
+    framebuffer.pitch = gpu.pitch;
+    framebuffer.bpp = 32;
+    framebuffer.red_mask_size = 8;
+    framebuffer.red_mask_shift = 16;
+    framebuffer.green_mask_size = 8;
+    framebuffer.green_mask_shift = 8;
+    framebuffer.blue_mask_size = 8;
+    framebuffer.blue_mask_shift = 0;
+    g_desktop.use_gpu = true;
+    printf("gui: using virtio-gpu %ux%u\n", gpu.width, gpu.height);
+  } else if (syscall1(SYS_GET_FRAMEBUFFER, (long)&framebuffer) != 0) {
+    display_release();
+    return 1;
+  }
+  if (desktop_render_init(&framebuffer) != 0) {
     display_release();
     return 1;
   }
@@ -306,6 +340,7 @@ int main(int argc, char **argv) {
   g_desktop.mouse_y = (int32_t)framebuffer.height / 2;
   desktop_mark_dirty();
   desktop_render();
+  printf("gui: initial frame submitted\n");
 
   for (;;) {
     process_input();

@@ -1,0 +1,14 @@
+diff --git a/content/shell/app/shell_main_delegate.cc b/content/shell/app/shell_main_delegate.cc
+--- a/content/shell/app/shell_main_delegate.cc
++++ b/content/shell/app/shell_main_delegate.cc
+@@ -77,8 +77,8 @@
+ #include "content/shell/common/v8_crashpad_support_win.h"
+ #endif
+ 
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_ANDROID)
+-#include "v8/include/v8-wasm-trap-handler-posix.h"
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#include "v8/include/v8-wasm-trap-handler-posix.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_IOS)

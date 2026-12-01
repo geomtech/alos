@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <errno.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include "libm.h"
@@ -125,8 +127,14 @@ double exp(double x)
 	/* Without fma the worst case error is 0.25/N ulp larger.  */
 	/* Worst case error is less than 0.5+1.11/N+(abs poly error * 2^53) ulp.  */
 	tmp = tail + r + r2 * (C2 + r * C3) + r2 * r2 * (C4 + r * C5);
-	if (predict_false(abstop == 0))
-		return specialcase(tmp, sbits, ki);
+	if (predict_false(abstop == 0)) {
+		/* ALOS : errno POSIX pour les dépassements proches des limites ;
+		   le seuil log(DBL_MAX) reste valable en arrondi dirigé. */
+		double result = specialcase(tmp, sbits, ki);
+		if (x > 0x1.62e42fefa39efp9 || result < DBL_MIN)
+			errno = ERANGE;
+		return result;
+	}
 	scale = asdouble(sbits);
 	/* Note: tmp == 0 or |tmp| > 2^-200 and scale > 2^-739, so there
 	   is no spurious underflow here even without fma.  */

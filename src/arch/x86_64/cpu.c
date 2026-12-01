@@ -2,6 +2,7 @@
 #include "cpu.h"
 #include "../../kernel/klog.h"
 #include "gdt.h"
+#include "smp.h"
 #include "xstate.h"
 
 /* External syscall entry point (defined in interrupts.s) */
@@ -68,6 +69,9 @@ void cpu_init(void) {
  * - SFMASK: Contains the RFLAGS mask (bits to clear on SYSCALL)
  */
 void syscall_init_msr(void) {
+  /* Initialise GS_BASE=0 et KERNEL_GS_BASE=&cpus[0] sur le BSP */
+  smp_init_bsp_gs();
+
   /* Enable SYSCALL/SYSRET in EFER */
   uint64_t efer = rdmsr(MSR_EFER);
   efer |= EFER_SCE;

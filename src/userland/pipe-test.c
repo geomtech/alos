@@ -2,7 +2,10 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -51,6 +54,16 @@ int main(void) {
     CHECK(read(fds[0], &c, 1) == 1 && c == 'a');
     CHECK(read(fds[0], &c, 1) == 0);
     CHECK(close(fds[0]) == 0);
+    struct rlimit limit;
+    int limit_result = getrlimit(RLIMIT_NOFILE, &limit);
+    CHECK(limit_result == 0 && limit.rlim_cur > 0 &&
+          limit.rlim_cur <= SIZE_MAX / sizeof(int));
+    if (limit_result != 0 || !limit.rlim_cur ||
+        limit.rlim_cur > SIZE_MAX / sizeof(int)) return 1;
+    size_t capacity = (size_t)limit.rlim_cur;
+    int *filled = malloc(capacity * sizeof(*filled));
+    CHECK(filled != NULL);
+    if (!filled) return 1;
     CHECK(pipe(fds) == 0);
     int child = fork();
     CHECK(child >= 0);
@@ -62,21 +75,28 @@ int main(void) {
         _exit(ok ? 0 : 1);
     }
     close(fds[1]);
-    int filled[32], number = 0;
-    while (number < 32) {
+    size_t number = 0;
+    while (number < capacity) {
         int fd = dup(0);
         if (fd < 0) break;
         filled[number++] = fd;
     }
-    CHECK(number > 0 && errno == EMFILE);
-    if (number) {
+    CHECK(number > 0 && number < capacity && errno == EMFILE);
+    if (number > 0 && number < capacity && errno == EMFILE) {
         close(filled[--number]);
-        CHECK(pipe(fds) == -1 && errno == EMFILE);
+        int refused[2];
+        int pipe_result = pipe(refused);
+        CHECK(pipe_result == -1 && errno == EMFILE);
+        if (pipe_result == 0) {
+            close(refused[0]);
+            close(refused[1]);
+        }
         int spare = dup(0);
         CHECK(spare >= 0);
         if (spare >= 0) close(spare);
     }
     while (number) close(filled[--number]);
+    free(filled);
     struct pipe_pollfd delayed = {fds[0], 1, 0};
     CHECK(poll(&delayed, 1, 500) == 1 && (delayed.revents & 1));
     CHECK(read(fds[0], &c, 1) == 1 && c == 'b');

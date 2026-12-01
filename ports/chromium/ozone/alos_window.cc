@@ -3,14 +3,19 @@
 #include <algorithm>
 
 #include "alos_window_manager.h"
+#include "base/functional/bind.h"
 #include "base/notimplemented.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/time/time.h"
+#include "ui/base/cursor/platform_cursor.h"
 #include "ui/display/types/display_constants.h"
 #include "ui/events/event.h"
 #include "ui/events/event_constants.h"
 #include "ui/events/keycodes/dom/dom_code.h"
+#include "ui/events/keycodes/dom/dom_key.h"
+#include "ui/events/keycodes/keyboard_code_conversion.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/events/ozone/events_ozone.h"
 
 namespace ui {
 
@@ -37,6 +42,17 @@ KeyboardCode KeyboardCodeFromGui(uint32_t key, uint32_t scancode) {
       return VKEY_ESCAPE;
     case ' ':
       return VKEY_SPACE;
+    case ';':
+    case ':':
+      return VKEY_OEM_1;
+    case '/':
+    case '?':
+      return VKEY_OEM_2;
+    case '-':
+    case '_':
+      return VKEY_OEM_MINUS;
+    case '.':
+      return VKEY_OEM_PERIOD;
     default:
       break;
   }
@@ -56,6 +72,24 @@ KeyboardCode KeyboardCodeFromGui(uint32_t key, uint32_t scancode) {
       return VKEY_CONTROL;
     case 0x38:
       return VKEY_MENU;
+    case 0x47:
+      return VKEY_HOME;
+    case 0x48:
+      return VKEY_UP;
+    case 0x49:
+      return VKEY_PRIOR;
+    case 0x4b:
+      return VKEY_LEFT;
+    case 0x4d:
+      return VKEY_RIGHT;
+    case 0x4f:
+      return VKEY_END;
+    case 0x50:
+      return VKEY_DOWN;
+    case 0x51:
+      return VKEY_NEXT;
+    case 0x53:
+      return VKEY_DELETE;
     default:
       return VKEY_UNKNOWN;
   }
@@ -66,17 +100,13 @@ KeyboardCode KeyboardCodeFromGui(uint32_t key, uint32_t scancode) {
 std::unique_ptr<AlosWindow> AlosWindow::Create(
     PlatformWindowDelegate* delegate,
     AlosWindowManager* manager,
-    const gfx::Rect& requested_bounds,
-    const std::u16string& title) {
+    const gfx::Rect& requested_bounds) {
   gfx::Rect bounds = requested_bounds;
   if (bounds.width() <= 0 || bounds.height() <= 0)
     bounds.set_size(gfx::Size(kDefaultWidth, kDefaultHeight));
 
-  std::string utf8_title = base::UTF16ToUTF8(title);
-  if (utf8_title.empty())
-    utf8_title = "Chromium";
   gui_window_t* native = gui_create_window(
-      utf8_title.c_str(), static_cast<uint32_t>(bounds.width()),
+      "Chromium", static_cast<uint32_t>(bounds.width()),
       static_cast<uint32_t>(bounds.height()), GUI_WINDOW_DEFAULT);
   if (!native)
     return nullptr;
@@ -233,33 +263,56 @@ void AlosWindow::DispatchGuiEvent(const gui_event_t& event) {
       break;
     case GUI_EVENT_MOUSE_MOVE: {
       gfx::Point point(event.x, event.y);
-      MouseEvent mouse(EventType::kMouseMoved, point, bounds_.origin() + point,
+      MouseEvent mouse(EventType::kMouseMoved, point,
+                       bounds_.origin() + point.OffsetFromOrigin(),
                        base::TimeTicks::Now(),
                        EventFlagsFromGui(event.buttons, event.modifiers), 0);
       delegate_->DispatchEvent(&mouse);
-      last_buttons_ = event.buttons;
       break;
     }
     case GUI_EVENT_MOUSE_DOWN:
     case GUI_EVENT_MOUSE_UP: {
       bool pressed = event.type == GUI_EVENT_MOUSE_DOWN;
       int changed = ChangedButtonFlags(event.buttons, pressed);
+      last_buttons_ = event.buttons;
+      if (!changed)
+        break;
       gfx::Point point(event.x, event.y);
       MouseEvent mouse(pressed ? EventType::kMousePressed
                                : EventType::kMouseReleased,
-                       point, bounds_.origin() + point, base::TimeTicks::Now(),
-                       EventFlagsFromGui(event.buttons, event.modifiers),
+                       point, bounds_.origin() + point.OffsetFromOrigin(),
+                       base::TimeTicks::Now(),
+                       EventFlagsFromGui(event.buttons, event.modifiers) |
+                           changed,
                        changed);
-      delegate_->DispatchEvent(&mouse);
-      last_buttons_ = event.buttons;
+      // Comme les autres plateformes Ozone, passer par le constructeur natif
+      // de MouseEvent pour calculer le nombre de clics (double/triple clic).
+      DispatchEventFromNativeUiEvent(
+          &mouse, base::BindOnce(&PlatformWindowDelegate::DispatchEvent,
+                                 base::Unretained(delegate_.get())));
+      break;
+    }
+    case GUI_EVENT_MOUSE_SCROLL: {
+      gfx::Point point(event.x, event.y);
+      gfx::Vector2d offset(0, -event.scroll_y * MouseWheelEvent::kWheelDelta);
+      MouseWheelEvent wheel(offset, point,
+                            bounds_.origin() + point.OffsetFromOrigin(),
+                            base::TimeTicks::Now(),
+                            EventFlagsFromGui(event.buttons, event.modifiers),
+                            0);
+      delegate_->DispatchEvent(&wheel);
       break;
     }
     case GUI_EVENT_KEY_DOWN:
     case GUI_EVENT_KEY_UP: {
+      const KeyboardCode code = KeyboardCodeFromGui(event.key, event.scancode);
+      DomKey dom_key = DomKey::NONE;
+      if (event.key >= 0x20 && event.key != 0x7f)
+        dom_key = DomKey::FromCharacter(event.key);
       KeyEvent key(event.type == GUI_EVENT_KEY_DOWN ? EventType::kKeyPressed
                                                     : EventType::kKeyReleased,
-                   KeyboardCodeFromGui(event.key, event.scancode),
-                   DomCode::NONE, EventFlagsFromGui(0, event.modifiers),
+                   code, UsLayoutKeyboardCodeToDomCode(code),
+                   EventFlagsFromGui(0, event.modifiers), dom_key,
                    base::TimeTicks::Now());
       delegate_->DispatchEvent(&key);
       break;
@@ -297,11 +350,13 @@ int AlosWindow::EventFlagsFromGui(uint32_t buttons, uint32_t modifiers) const {
   if (buttons & 4U)
     flags |= EF_MIDDLE_MOUSE_BUTTON;
   if (modifiers & 1U)
-    flags |= EF_SHIFT_DOWN;
-  if (modifiers & 2U)
     flags |= EF_CONTROL_DOWN;
+  if (modifiers & 2U)
+    flags |= EF_SHIFT_DOWN;
   if (modifiers & 4U)
     flags |= EF_ALT_DOWN;
+  if (modifiers & 8U)
+    flags |= EF_ALTGR_DOWN;
   return flags;
 }
 
@@ -313,7 +368,7 @@ int AlosWindow::ChangedButtonFlags(uint32_t buttons, bool pressed) {
     return EF_RIGHT_MOUSE_BUTTON;
   if (changed & 4U)
     return EF_MIDDLE_MOUSE_BUTTON;
-  return EventFlagsFromGui(buttons, 0) & EF_MOUSE_BUTTON;
+  return EF_NONE;
 }
 
 }  // namespace ui

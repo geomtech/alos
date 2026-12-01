@@ -39,14 +39,15 @@ char *strcpy(char *dest, const char *src) {
 }
 
 char *strncpy(char *dest, const char *src, size_t n) {
-  char *ret = dest;
-  while (n && (*dest++ = *src++)) {
-    n--;
+  /* Exactement n octets ecrits : la copie du NUL compte dans n. */
+  size_t i = 0;
+  for (; i < n && src[i]; i++) {
+    dest[i] = src[i];
   }
-  while (n--) {
-    *dest++ = '\0';
+  for (; i < n; i++) {
+    dest[i] = '\0';
   }
-  return ret;
+  return dest;
 }
 
 char *strcat(char *dest, const char *src) {
@@ -63,8 +64,11 @@ char *strncat(char *dest, const char *src, size_t n) {
   char *ret = dest;
   while (*dest)
     dest++;
-  while (n && (*dest++ = *src++))
+  /* Au plus n octets de src puis un seul NUL. */
+  while (n && *src) {
+    *dest++ = *src++;
     n--;
+  }
   *dest = '\0';
   return ret;
 }
@@ -219,12 +223,12 @@ int memcmp(const void *s1, const void *s2, size_t n) {
 }
 
 char *strchr(const char *str, int c) {
-  while (*str != '\0') {
-    if (*str == (char)c)
-      return (char *)str;
+  while (*str != (char)c) {
+    if (*str == '\0')
+      return NULL;
     str++;
   }
-  return NULL;
+  return (char *)str;
 }
 
 char *strrchr(const char *str, int c) {

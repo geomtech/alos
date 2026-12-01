@@ -29,6 +29,8 @@ typedef struct {
     
     uint8_t mac_addr[6];        /* Adresse MAC */
     bool initialized;
+    uint16_t rx_buffers;
+    bool rx_full_reported;
     
     /* Statistiques */
     uint32_t packets_rx;
@@ -60,10 +62,7 @@ static NetInterface *g_netif = NULL;
 
 /* Taille des buffers RX */
 #define RX_BUFFER_SIZE 2048
-#define RX_BUFFER_COUNT 16
-
-/* Buffers RX pré-alloués */
-static uint8_t *rx_buffers[RX_BUFFER_COUNT];
+#define RX_BUFFER_LIMIT 256
 
 /* ============================================ */
 /*           Fonctions internes                 */
@@ -72,26 +71,19 @@ static uint8_t *rx_buffers[RX_BUFFER_COUNT];
 /**
  * Remplit la queue RX avec des buffers.
  */
-static void virtio_net_refill_rx(VirtioNetDriver *drv) {
+static void virtio_net_fill_rx(VirtioNetDriver *drv) {
     VirtQueue *vq = &drv->rx_queue;
-    
-    for (int i = 0; i < RX_BUFFER_COUNT && vq->num_free >= 1; i++) {
-        if (rx_buffers[i] == NULL) {
-            rx_buffers[i] = (uint8_t *)kmalloc(RX_BUFFER_SIZE);
-            if (rx_buffers[i] == NULL) {
-                continue;
-            }
-        }
-        
-        /* Ajouter le buffer à la queue (device-writable) */
-        int idx = virtio_queue_add_buf(vq, rx_buffers[i], RX_BUFFER_SIZE, true, false);
-        if (idx < 0) {
+
+    /* La limite garde au plus 512 Kio de buffers RX, même avec une grande file. */
+    while (drv->rx_buffers < RX_BUFFER_LIMIT && vq->num_free) {
+        void *buffer = kmalloc(RX_BUFFER_SIZE);
+        if (!buffer) break;
+        if (virtio_queue_add_buf(vq, buffer, RX_BUFFER_SIZE, true, false) < 0) {
+            kfree(buffer);
             break;
         }
+        drv->rx_buffers++;
     }
-    
-    /* Notifier le device */
-    virtio_notify(drv->vdev, vq);
 }
 
 /**
@@ -99,36 +91,41 @@ static void virtio_net_refill_rx(VirtioNetDriver *drv) {
  */
 static void virtio_net_receive(VirtioNetDriver *drv) {
     VirtQueue *vq = &drv->rx_queue;
-    
+    bool recycled = false;
+
+    /* idx est écrit par le périphérique. Une file pleine de réceptions
+     * signale que tous les buffers fournis ont été utilisés. */
+    uint16_t pending = ((volatile VirtqUsed *)vq->used)->idx - vq->last_used_idx;
+    bool full = pending && pending == drv->rx_buffers && !drv->rx_full_reported;
+    if (full) drv->rx_full_reported = true;
+
     while (virtio_queue_has_used(vq)) {
         uint32_t len;
         uint8_t *buf = (uint8_t *)virtio_queue_get_used(vq, &len);
         
-        if (buf == NULL || len <= VIRTIO_NET_HDR_SIZE) {
-            continue;
-        }
-        
-        /* Le paquet commence après le header VirtIO (10 bytes) */
-        uint8_t *pkt_data = buf + VIRTIO_NET_HDR_SIZE;
-        uint32_t pkt_len = len - VIRTIO_NET_HDR_SIZE;
-        
-        /* Traiter le paquet Ethernet */
-        if (pkt_len > 0 && g_netif != NULL) {
+        if (buf == NULL) continue;
+        if (len > VIRTIO_NET_HDR_SIZE && len <= RX_BUFFER_SIZE && g_netif) {
+            uint8_t *pkt_data = buf + VIRTIO_NET_HDR_SIZE;
+            uint32_t pkt_len = len - VIRTIO_NET_HDR_SIZE;
             ethernet_handle_packet_netif(g_netif, pkt_data, pkt_len);
             drv->packets_rx++;
-            
-            if (g_netif != NULL) {
-                g_netif->packets_rx++;
-                g_netif->bytes_rx += pkt_len;
-            }
+            g_netif->packets_rx++;
+            g_netif->bytes_rx += pkt_len;
         }
         
-        /* Remettre le buffer dans la queue RX */
-        virtio_queue_add_buf(vq, buf, RX_BUFFER_SIZE, true, false);
+        /* Même un paquet mal formé doit rendre son buffer à la file RX. */
+        if (virtio_queue_add_buf(vq, buf, RX_BUFFER_SIZE, true, false) >= 0)
+            recycled = true;
+        else {
+            drv->errors++;
+            drv->rx_buffers--;
+            kfree(buf);
+        }
     }
     
-    /* Notifier le device */
-    virtio_notify(drv->vdev, vq);
+    if (recycled) virtio_notify(drv->vdev, vq);
+    if (full)
+        KLOG_WARN_DEC("VIRTIO-NET", "All RX buffers used before drain: ", pending);
 }
 
 /**
@@ -243,7 +240,7 @@ static int virtio_netif_send(NetInterface *netif, uint8_t *data, int len) {
 /* ============================================ */
 
 VirtIONetDevice *virtio_net_init(PCIDevice *pci_dev) {
-    KLOG_INFO("VIRTIO-NET", "=== VirtIO Network Driver (MMIO) ===");
+    KLOG_INFO("VIRTIO-NET", "=== VirtIO Network Driver ===");
     
     if (pci_dev == NULL) {
         return NULL;
@@ -255,13 +252,6 @@ VirtIONetDevice *virtio_net_init(PCIDevice *pci_dev) {
         KLOG_ERROR("VIRTIO-NET", "Failed to create VirtIO device");
         return NULL;
     }
-    
-    /* Afficher le mode de transport
-     * Note: VirtIO PCI Legacy utilise toujours PIO car BAR0 est un I/O BAR.
-     * Le BAR1 MMIO est pour MSI-X, pas pour les registres.
-     */
-    KLOG_INFO("VIRTIO-NET", "Transport: PCI Legacy (PIO)");
-    KLOG_INFO_HEX("VIRTIO-NET", "I/O Base: ", vdev->transport.pci.io_base);
     
     /* Allouer le driver */
     VirtioNetDriver *drv = (VirtioNetDriver *)kmalloc(sizeof(VirtioNetDriver));
@@ -275,11 +265,8 @@ VirtIONetDevice *virtio_net_init(PCIDevice *pci_dev) {
     drv->packets_rx = 0;
     drv->packets_tx = 0;
     drv->errors = 0;
-    
-    /* Initialiser les buffers RX */
-    for (int i = 0; i < RX_BUFFER_COUNT; i++) {
-        rx_buffers[i] = NULL;
-    }
+    drv->rx_buffers = 0;
+    drv->rx_full_reported = false;
     
     /* Enable Bus Mastering */
     pci_enable_bus_mastering(pci_dev);
@@ -326,16 +313,20 @@ VirtIONetDevice *virtio_net_init(PCIDevice *pci_dev) {
         idt_set_gate(32 + irq, (uint64_t)(uintptr_t)irq11_handler, 0x08, 0x8E, 0);
     }
     
-    /* Remplir la queue RX */
-    virtio_net_refill_rx(drv);
-    
-    /* Finaliser l'initialisation */
-    if (virtio_finalize_init(vdev) < 0) {
+    virtio_net_fill_rx(drv);
+    if (!drv->rx_buffers || virtio_finalize_init(vdev) < 0) {
         KLOG_ERROR("VIRTIO-NET", "Failed to finalize init!");
-        kfree(drv);
         virtio_destroy(vdev);
+        for (uint16_t i = 0; i < drv->rx_queue.size; i++)
+            kfree(drv->rx_queue.buffers[i]);
+        kfree(drv->rx_queue.buffers);
+        kfree(drv->tx_queue.buffers);
+        kfree(drv);
         return NULL;
     }
+
+    KLOG_INFO_DEC("VIRTIO-NET", "RX queue slots: ", drv->rx_queue.size);
+    KLOG_INFO_DEC("VIRTIO-NET", "RX buffers posted: ", drv->rx_buffers);
     
     drv->initialized = true;
     g_driver = drv;
@@ -369,6 +360,7 @@ VirtIONetDevice *virtio_net_init(PCIDevice *pci_dev) {
         netdev_register(g_netif);
     }
     
+    virtio_notify(vdev, &drv->rx_queue);
     KLOG_INFO("VIRTIO-NET", "Driver initialized successfully!");
     
     /* Retourner un pointeur compatible avec l'ancienne API */

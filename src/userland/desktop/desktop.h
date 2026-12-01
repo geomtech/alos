@@ -5,7 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/framebuffer.h>
+#include <sys/gpu.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 
 #define DESKTOP_MAX_CLIENTS 12
 #define DESKTOP_MAX_WINDOWS 16
@@ -30,6 +32,7 @@ typedef enum {
 typedef struct {
   char name[64];
   char executable[128];
+  char arguments[256];
 } desktop_app_t;
 
 struct desktop_client {
@@ -50,16 +53,20 @@ struct desktop_window {
   desktop_window_state_t state;
   bool minimized;
   bool focused;
+  pid_t owner_pid;
 
   uint32_t *surface;
   uint32_t surface_width;
   uint32_t surface_height;
   uint32_t surface_stride;
+  bool surface_presented;
 };
 
 typedef struct {
   framebuffer_info_t framebuffer;
+  bool use_gpu; /* surface virtio-gpu (flush explicite) au lieu du framebuffer Limine */
   uint32_t *backbuffer;
+  uint32_t *wallpaper;
   int listener_fd;
 
   desktop_client_t clients[DESKTOP_MAX_CLIENTS];
@@ -72,6 +79,7 @@ typedef struct {
   int32_t mouse_x;
   int32_t mouse_y;
   uint32_t mouse_buttons;
+  uint32_t key_modifiers;
   desktop_window_t *capture;
   bool dragging;
   bool resizing;
@@ -83,6 +91,10 @@ typedef struct {
   uint32_t app_count;
   uint32_t child_count;
   bool dirty;
+  bool cursor_dirty;
+  bool cursor_drawn;
+  int32_t last_cursor_x;
+  int32_t last_cursor_y;
 } desktop_t;
 
 extern desktop_t g_desktop;
@@ -90,6 +102,8 @@ extern desktop_t g_desktop;
 uint32_t desktop_work_height(void);
 gui_rect_t desktop_client_rect(const desktop_window_t *window);
 void desktop_mark_dirty(void);
+void desktop_mark_cursor_dirty(void);
+void desktop_present_window_rect(desktop_window_t *window, gui_rect_t damage);
 
 int desktop_render_init(const framebuffer_info_t *framebuffer);
 void desktop_render(void);
@@ -97,6 +111,7 @@ void desktop_render_shutdown(void);
 
 desktop_window_t *desktop_create_window(desktop_client_t *client,
                                         const gui_wire_message_t *message);
+desktop_window_t *desktop_create_pending_window(const char *title, pid_t pid);
 void desktop_destroy_window(desktop_window_t *window);
 void desktop_destroy_client_windows(desktop_client_t *client);
 desktop_window_t *desktop_find_window(desktop_client_t *client,

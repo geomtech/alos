@@ -1,0 +1,28 @@
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+--- a/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h
+@@ -96,10 +96,20 @@
+     access_flag = PROT_READ | PROT_WRITE | PROT_EXEC;
+ #endif
+   }
+-#endif
+-
+-  void* ret = mmap(reinterpret_cast<void*>(hint), length, access_flag,
+-                   map_flags, fd, 0);
++#endif
++
++#if PA_BUILDFLAG(IS_ALOS)
++  // Gin reserves the V8 CodeRange through PartitionAlloc. Only mark the
++  // anonymous reservation that explicitly asks for JIT permissions.
++  if (fd == -1 && page_tag == PageTag::kV8 &&
++      accessibility.permissions ==
++          PageAccessibilityConfiguration::kInaccessibleWillJitLater) {
++    map_flags |= MAP_JIT;
++  }
++#endif
++
++  void* ret = mmap(reinterpret_cast<void*>(hint), length, access_flag,
++                   map_flags, fd, 0);
+   if (ret == MAP_FAILED) {
+     s_allocPageErrorCode = errno;
+     ret = nullptr;

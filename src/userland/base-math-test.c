@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55,6 +56,17 @@ int main(void) {
   CHECK(isinf(ldexp(1, 1024)) && errno == ERANGE);
   errno = 0;
   CHECK(ldexp(1, -1075) == 0 && errno == ERANGE);
+  errno = EDOM;
+  CHECK(ldexp(1, -1074) == 0x1p-1074 && errno == EDOM);
+  CHECK(ldexpl(0x1p-16445L, 0) == 0x1p-16445L && errno == EDOM);
+  errno = 0;
+  CHECK(ldexp(3, -1075) == 0x1p-1073 && errno == ERANGE);
+  errno = 0;
+  CHECK(isinf(ldexp(1, INT_MAX)) && errno == ERANGE);
+  errno = 0;
+  CHECK(ldexp(1, INT_MIN) == 0 && errno == ERANGE);
+  errno = 0;
+  CHECK(ldexpl(1, INT_MIN) == 0 && errno == ERANGE);
   errno = 0;
   CHECK(exp(0) == 1 && exp(-INFINITY) == 0 && errno == 0);
   CHECK(isinf(exp(INFINITY)) && isnan(exp(NAN)) && errno == 0);

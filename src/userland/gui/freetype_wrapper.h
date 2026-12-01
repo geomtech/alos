@@ -24,6 +24,7 @@ typedef struct ft_font {
     size_t font_size;            /* Taille des données */
     uint32_t size;               /* Taille de la police en pixels */
     bool initialized;            /* Police initialisée ? */
+    bool disable_hinting;        /* Rendu sans hinting */
 } ft_font_t;
 
 /* Structure pour les métriques d'un glyphe */
@@ -60,6 +61,9 @@ void ft_free_font(ft_font_t* font);
  * @return 0 en cas de succès, -1 en cas d'erreur
  */
 int ft_set_font_size(ft_font_t* font, uint32_t size);
+
+/* Active ou désactive le hinting et invalide le cache de cette police. */
+void ft_set_hinting(ft_font_t* font, bool enabled);
 
 /* Récupère les métriques d'un glyphe Unicode
  * @param font Police à utiliser

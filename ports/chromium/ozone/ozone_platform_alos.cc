@@ -6,10 +6,10 @@
 #include "alos_surface_factory.h"
 #include "alos_window.h"
 #include "alos_window_manager.h"
-#include "base/memory/no_destructor.h"
 #include "base/memory/raw_ptr.h"
-#include "base/notimplemented.h"
 #include "base/message_loop/message_pump_for_ui.h"
+#include "base/no_destructor.h"
+#include "base/notimplemented.h"
 #include "base/task/current_thread.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/threading/thread_checker.h"
@@ -121,8 +121,8 @@ class OzonePlatformAlos final : public OzonePlatform {
     if (!window_manager_)
       return nullptr;
     auto window = AlosWindow::Create(delegate, window_manager_.get(),
-                                     properties.bounds, properties.title);
-    if (event_source_)
+                                     properties.bounds);
+    if (window && event_source_)
       event_source_->StartWatching();
     return window;
   }

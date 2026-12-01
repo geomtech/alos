@@ -1,0 +1,24 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -1713,11 +1713,15 @@
+   int flags = ChildProcessHost::CHILD_NORMAL;
+ #endif
+ 
+-  // Find the renderer before creating the channel so if this fails early we
+-  // return without creating the channel.
+-  base::FilePath renderer_path = ChildProcessHost::GetChildPath(flags);
+-  if (renderer_path.empty())
+-    return false;
++  // Resolve an executable only when launching a separate renderer process.
++  // If lookup fails, return before creating the channel.
++  base::FilePath renderer_path;
++  if (!run_renderer_in_process()) {
++    renderer_path = ChildProcessHost::GetChildPath(flags);
++    if (renderer_path.empty()) {
++      return false;
++    }
++  }
+ 
+   is_initialized_ = true;
+   is_dead_ = false;

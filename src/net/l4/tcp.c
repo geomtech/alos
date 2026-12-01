@@ -10,6 +10,7 @@
 #include "../../kernel/klog.h"
 #include "../../mm/kheap.h"
 #include "../../include/errno.h"
+#include "../../include/string.h"
 #include "../../kernel/native_poll.h"
 
 /* ===========================================
@@ -18,6 +19,8 @@
 static tcp_socket_t* tcp_sockets = NULL;
 static int tcp_socket_capacity = 0;  /* Nombre de slots alloués */
 static int tcp_socket_count = 0;     /* Nombre de sockets en utilisation */
+
+#define TCP_ACTIVE_RX_BITMAP_SIZE (TCP_ACTIVE_RECV_SIZE / 8)
 
 /* ===========================================
  * Fonctions utilitaires locales
@@ -80,11 +83,10 @@ static inline uint16_t tcp_make_data_offset_flags(int header_len, uint8_t flags)
  * Le calcul se fait en additionnant tous les mots de 16 bits
  * en network byte order (big-endian), puis en prenant le complément à 1.
  */
-static uint16_t tcp_checksum(uint8_t* src_ip, uint8_t* dest_ip, 
-                              tcp_header_t* tcp_hdr, uint8_t* data, int data_len)
+static uint16_t tcp_checksum(uint8_t* src_ip, uint8_t* dest_ip,
+                             const uint8_t* segment, int tcp_len)
 {
     uint32_t sum = 0;
-    int tcp_len = TCP_HEADER_SIZE + data_len;
     
     /* === Pseudo Header (12 bytes) === */
     /* Structure: SrcIP(4) + DestIP(4) + Zero(1) + Proto(1) + TCP_Length(2) */
@@ -104,16 +106,9 @@ static uint16_t tcp_checksum(uint8_t* src_ip, uint8_t* dest_ip,
     /* TCP Length (16 bits) - en host byte order, sera additionné tel quel */
     sum += (uint16_t)tcp_len;
     
-    /* === TCP Header (déjà en network byte order) === */
-    /* On additionne les mots de 16 bits directement sans conversion */
-    uint8_t* ptr = (uint8_t*)tcp_hdr;
-    for (int i = 0; i < TCP_HEADER_SIZE; i += 2) {
-        sum += ((uint16_t)ptr[i] << 8) | ptr[i + 1];
-    }
-    
-    /* === TCP Data === */
-    ptr = data;
-    int remaining = data_len;
+    /* En-tête, options et données sont contigus, en ordre réseau. */
+    const uint8_t* ptr = segment;
+    int remaining = tcp_len;
     while (remaining > 1) {
         sum += ((uint16_t)ptr[0] << 8) | ptr[1];
         ptr += 2;
@@ -158,9 +153,15 @@ static void tcp_init_socket(tcp_socket_t* sock)
     sock->ack = 0;
     sock->window = 8192;  /* Fenêtre par défaut */
     sock->flags = 0;
+    sock->active_recv_buffer = NULL;
     sock->recv_head = 0;
     sock->recv_tail = 0;
     sock->recv_count = 0;
+    sock->recv_pending = 0;
+    sock->recv_fin_pending = false;
+    sock->recv_fin_seq = 0;
+    sock->recv_generation = 0;
+    sock->recv_gap_started = 0;
     for (int j = 0; j < 4; j++) {
         sock->remote_ip[j] = 0;
     }
@@ -429,6 +430,8 @@ void tcp_close(tcp_socket_t* sock)
     /* Pour SYN_RCVD ou autres états, on ne fait rien de spécial */
     
     /* Libérer le socket immédiatement */
+    kfree(sock->active_recv_buffer);
+    sock->active_recv_buffer = NULL;
     sock->state = TCP_STATE_CLOSED;
     sock->remote_port = 0;
     sock->seq = 0;
@@ -522,7 +525,7 @@ static void tcp_send_rst(uint8_t* dest_ip, uint16_t dest_port, uint16_t src_port
             my_ip[i] = MY_IP[i];
         }
     }
-    tcp->checksum = tcp_checksum(my_ip, dest_ip, tcp, NULL, 0);
+    tcp->checksum = tcp_checksum(my_ip, dest_ip, buffer, TCP_HEADER_SIZE);
     
     /* Résoudre MAC et envoyer */
     uint8_t dest_mac[6];
@@ -540,11 +543,14 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
 {
     if (sock == NULL) return false;
     
-    /* Buffer pour le paquet TCP (header + payload) */
-    uint8_t buffer[1500];
+    /* MSS explicite sur les SYN natifs : évite le repli IPv4 à 536 octets. */
+    bool advertise_mss = sock->native_posix && (flags & TCP_FLAG_SYN);
+    int header_len = TCP_HEADER_SIZE + (advertise_mss ? 4 : 0);
+    enum { TCP_IPV4_MSS = 1460 };
+    uint8_t buffer[TCP_HEADER_SIZE + TCP_IPV4_MSS];
     
     /* Vérifier que le paquet n'est pas trop grand */
-    if (len > (int)(sizeof(buffer) - TCP_HEADER_SIZE)) {
+    if (len < 0 || len > (int)sizeof(buffer) - header_len) {
         KLOG_ERROR_DEC("TCP", "Payload too large: ", len);
         return false;
     }
@@ -556,16 +562,18 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
     tcp->dest_port = htons(sock->remote_port);
     tcp->seq_num = htonl(sock->seq);
     tcp->ack_num = htonl(sock->ack);
-    tcp->data_offset_flags = htons(tcp_make_data_offset_flags(TCP_HEADER_SIZE, flags));
+    tcp->data_offset_flags = htons(tcp_make_data_offset_flags(header_len, flags));
     tcp->window_size = htons(sock->window);
     tcp->checksum = 0;  /* Calculé après */
     tcp->urgent_ptr = 0;
     
-    /* === Copier le payload === */
-    uint8_t* tcp_payload = buffer + TCP_HEADER_SIZE;
-    for (int i = 0; i < len; i++) {
-        tcp_payload[i] = payload[i];
+    if (advertise_mss) {
+        buffer[TCP_HEADER_SIZE] = 2;
+        buffer[TCP_HEADER_SIZE + 1] = 4;
+        buffer[TCP_HEADER_SIZE + 2] = TCP_IPV4_MSS >> 8;
+        buffer[TCP_HEADER_SIZE + 3] = TCP_IPV4_MSS & 0xff;
     }
+    if (len) memcpy(buffer + header_len, payload, (size_t)len);
     
     /* === Calculer le checksum === */
     /* On a besoin de notre IP source */
@@ -579,7 +587,7 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
         }
     }
     
-    tcp->checksum = tcp_checksum(my_ip, sock->remote_ip, tcp, tcp_payload, len);
+    tcp->checksum = tcp_checksum(my_ip, sock->remote_ip, buffer, header_len + len);
     
     /* === Résoudre la MAC de destination === */
     uint8_t dest_mac[6];
@@ -606,7 +614,9 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
     KLOG_DEBUG("TCP", "Sending packet");
     
     /* === Envoyer via IPv4 === */
-    ipv4_send_packet(netif, dest_mac, sock->remote_ip, IP_PROTO_TCP, buffer, TCP_HEADER_SIZE + len);
+    if (!ipv4_send_packet(netif, dest_mac, sock->remote_ip, IP_PROTO_TCP,
+                          buffer, header_len + len))
+        return false;
     
     /* === Incrémenter SEQ après envoi === */
     /* SYN et FIN consomment chacun 1 numéro de séquence */
@@ -635,9 +645,126 @@ bool tcp_send_packet(tcp_socket_t* sock, uint8_t flags, uint8_t* payload, int le
  * Réception et machine à états
  * =========================================== */
 
-/**
- * Traite un paquet TCP reçu.
- */
+static void tcp_copy_recv(tcp_socket_t* sock, const uint8_t* data,
+                          unsigned length, unsigned capacity)
+{
+    uint8_t* buffer = tcp_recv_storage(sock);
+    unsigned first = capacity - sock->recv_head;
+    if (first > length) first = length;
+    memcpy(buffer + sock->recv_head, data, first);
+    if (length > first)
+        memcpy(buffer, data + first, length - first);
+}
+
+/* Les octets futurs occupent les positions libres du même tampon circulaire.
+ * Le bitmap les distingue des trous et recv_count ne compte que les données
+ * contiguës. La fenêtre annoncée garde le même bord droit quand ACK avance. */
+static unsigned tcp_receive_data(tcp_socket_t* sock, const uint8_t* data,
+                                 unsigned length, unsigned offset,
+                                 unsigned capacity, unsigned limit)
+{
+    if (offset >= limit || !length) return 0;
+    if (length > limit - offset) length = limit - offset;
+
+    if (offset == 0 && sock->recv_pending == 0) {
+        if (!sock->read_shutdown) tcp_copy_recv(sock, data, length, capacity);
+        return length;
+    }
+    if (!sock->active_recv_buffer) return 0;
+
+    uint8_t* buffer = sock->active_recv_buffer;
+    uint8_t* bitmap = buffer + TCP_ACTIVE_RECV_SIZE;
+    unsigned index = (sock->recv_head + offset) % capacity;
+    for (unsigned i = 0; i < length; i++) {
+        uint8_t bit = 1u << (index % 8);
+        if (!(bitmap[index / 8] & bit)) {
+            if (!sock->read_shutdown) buffer[index] = data[i];
+            bitmap[index / 8] |= bit;
+            sock->recv_pending++;
+        }
+        if (++index == capacity) index = 0;
+    }
+
+    unsigned contiguous = 0;
+    index = sock->recv_head;
+    while (contiguous < limit && sock->recv_pending) {
+        uint8_t bit = 1u << (index % 8);
+        if (!(bitmap[index / 8] & bit)) break;
+        bitmap[index / 8] &= (uint8_t)~bit;
+        sock->recv_pending--;
+        contiguous++;
+        if (++index == capacity) index = 0;
+    }
+    return contiguous;
+}
+
+static void tcp_receive_native(tcp_socket_t* sock, uint32_t seq,
+                               uint8_t flags, const uint8_t* data, int length)
+{
+    /* Le pair peut renvoyer son SYN-ACK si notre ACK initial a été perdu. */
+    if (flags & TCP_FLAG_SYN) {
+        if ((flags & TCP_FLAG_ACK) && seq + 1 == sock->ack)
+            tcp_send_packet(sock, TCP_FLAG_ACK, NULL, 0);
+        return;
+    }
+    if (!length && !(flags & TCP_FLAG_FIN)) return;
+    if (sock->state == TCP_STATE_CLOSE_WAIT) {
+        tcp_send_packet(sock, TCP_FLAG_ACK, NULL, 0);
+        return;
+    }
+
+    int32_t relative = (int32_t)(seq - sock->ack);
+    unsigned offset = relative > 0 ? (unsigned)relative : 0;
+    unsigned skip = 0;
+    if (relative < 0)
+        skip = relative <= -length ? (unsigned)length : (unsigned)-relative;
+    unsigned capacity = tcp_recv_capacity(sock);
+    unsigned limit = capacity - sock->recv_count;
+    uint32_t fin_seq = seq + (uint32_t)length;
+    uint32_t fin_offset = fin_seq - sock->ack;
+    if ((flags & TCP_FLAG_FIN) && !sock->recv_fin_pending &&
+        ((relative <= 0 && fin_offset <= limit) ||
+         (sock->active_recv_buffer && fin_offset < limit))) {
+        sock->recv_fin_pending = true;
+        sock->recv_fin_seq = fin_seq;
+    }
+    if (sock->recv_fin_pending && sock->recv_fin_seq - sock->ack < limit)
+        limit = sock->recv_fin_seq - sock->ack;
+
+    bool had_gap = sock->recv_pending != 0;
+    bool was_empty = sock->recv_count == 0;
+    unsigned advanced = tcp_receive_data(sock, data + skip,
+                                         (unsigned)length - skip, offset,
+                                         capacity, limit);
+    sock->recv_head = (sock->recv_head + advanced) % capacity;
+    if (sock->read_shutdown) sock->recv_tail = sock->recv_head;
+    else sock->recv_count += advanced;
+    sock->ack += advanced;
+    sock->window = capacity - sock->recv_count;
+
+    bool eof = sock->recv_fin_pending && sock->recv_fin_seq == sock->ack;
+    if (eof) {
+        sock->recv_fin_pending = false;
+        sock->ack++;
+        sock->state = TCP_STATE_CLOSE_WAIT;
+    }
+    tcp_send_packet(sock, TCP_FLAG_ACK, NULL, 0);
+    if (had_gap && (!sock->recv_pending || eof)) {
+        uint64_t duration = timer_get_ticks() - sock->recv_gap_started;
+        if (duration >= 250)
+            KLOG_WARN_DEC("TCP", "Receive sequence gap lasted, ms: ",
+                          (uint32_t)duration);
+    } else if (!had_gap && sock->recv_pending) {
+        sock->recv_gap_started = timer_get_ticks();
+    }
+    if ((was_empty && sock->recv_count) || eof) {
+        ++sock->recv_generation;
+        wait_queue_wake_all(&sock->recv_waitqueue);
+        native_poll_notify();
+    }
+}
+
+/** Traite un paquet TCP reçu. */
 void tcp_handle_packet(ipv4_header_t* ip_hdr, uint8_t* data, int len)
 {
     /* Vérifier la taille minimale */
@@ -692,35 +819,10 @@ void tcp_handle_packet(ipv4_header_t* ip_hdr, uint8_t* data, int len)
         native_poll_notify();
         return;
     }
-    if (sock->native_posix && sock->state == TCP_STATE_ESTABLISHED) {
-        int payload_len = len - header_len;
-        uint8_t* payload = data + header_len;
-        int32_t already = (int32_t)(sock->ack - seq_num);
-        if (already < 0) {
-            tcp_send_packet(sock, TCP_FLAG_ACK, NULL, 0);
-            return;
-        }
-        int skip = already > payload_len ? payload_len : already;
-        int stored = skip;
-        while (stored < payload_len && sock->recv_count < TCP_RECV_BUFFER_SIZE) {
-            if (!sock->read_shutdown) {
-                sock->recv_buffer[sock->recv_head] = payload[stored];
-                sock->recv_head = (sock->recv_head + 1) % TCP_RECV_BUFFER_SIZE;
-                ++sock->recv_count;
-            }
-            ++stored;
-            ++sock->ack;
-        }
-        /* Ne jamais acquitter les octets perdus faute de place. */
-        sock->window = TCP_RECV_BUFFER_SIZE - sock->recv_count;
-        if ((flags & TCP_FLAG_FIN) && sock->ack == seq_num + (uint32_t)payload_len) {
-            ++sock->ack;
-            sock->state = TCP_STATE_CLOSE_WAIT;
-        }
-        if (payload_len || (flags & TCP_FLAG_FIN))
-            tcp_send_packet(sock, TCP_FLAG_ACK, NULL, 0);
-        wait_queue_wake_all(&sock->recv_waitqueue);
-        native_poll_notify();
+    if (sock->native_posix && (sock->state == TCP_STATE_ESTABLISHED ||
+                               sock->state == TCP_STATE_CLOSE_WAIT)) {
+        tcp_receive_native(sock, seq_num, flags, data + header_len,
+                           len - header_len);
         return;
     }
     
@@ -790,7 +892,9 @@ void tcp_handle_packet(ipv4_header_t* ip_hdr, uint8_t* data, int len)
                 wait_queue_init(&client_sock->accept_waitqueue);
                 
                 /* Envoyer SYN-ACK depuis le socket client */
-                tcp_send_packet(client_sock, TCP_FLAG_SYN | TCP_FLAG_ACK, NULL, 0);
+                if (!tcp_send_packet(client_sock, TCP_FLAG_SYN | TCP_FLAG_ACK,
+                                     NULL, 0))
+                    tcp_close(client_sock);
                 
                 /* Le socket serveur reste en LISTEN - rien à changer! */
             }
@@ -805,7 +909,8 @@ void tcp_handle_packet(ipv4_header_t* ip_hdr, uint8_t* data, int len)
                  * On doit envoyer le même SYN-ACK qu'avant.
                  * tcp_send_packet va incrémenter seq, donc on le décrémente d'abord. */
                 sock->seq--;
-                tcp_send_packet(sock, TCP_FLAG_SYN | TCP_FLAG_ACK, NULL, 0);
+                if (!tcp_send_packet(sock, TCP_FLAG_SYN | TCP_FLAG_ACK, NULL, 0))
+                    sock->seq++;
                 return;
             }
             
@@ -1086,6 +1191,35 @@ int tcp_bind(tcp_socket_t* sock, uint16_t port)
     return 0;
 }
 
+#define TCP_EPHEMERAL_FIRST 49152u
+#define TCP_EPHEMERAL_COUNT (65536u - TCP_EPHEMERAL_FIRST)
+
+/*
+ * Choisit un port éphémère libre en partant après le dernier attribué, sans
+ * journaliser les ports occupés (cas normal lors de connexions successives).
+ */
+int tcp_bind_ephemeral(tcp_socket_t* sock)
+{
+    static uint32_t next_offset;
+
+    if (sock == NULL) return -EINVAL;
+    for (uint32_t attempt = 0; attempt < TCP_EPHEMERAL_COUNT; attempt++) {
+        uint16_t port = (uint16_t)(TCP_EPHEMERAL_FIRST +
+                                   (next_offset + attempt) % TCP_EPHEMERAL_COUNT);
+        bool used = false;
+        for (int i = 0; i < tcp_socket_capacity && !used; i++) {
+            used = tcp_sockets[i].in_use && &tcp_sockets[i] != sock &&
+                   tcp_sockets[i].local_port == port;
+        }
+        if (!used) {
+            next_offset = (next_offset + attempt + 1) % TCP_EPHEMERAL_COUNT;
+            sock->local_port = port;
+            return 0;
+        }
+    }
+    return -EADDRINUSE;
+}
+
 int tcp_connect_start(tcp_socket_t* sock, const uint8_t remote_ip[4],
                       uint16_t remote_port)
 {
@@ -1098,17 +1232,21 @@ int tcp_connect_start(tcp_socket_t* sock, const uint8_t remote_ip[4],
     if (sock->state == TCP_STATE_SYN_SENT) return -EALREADY;
     if (sock->state != TCP_STATE_CLOSED) return -EINVAL;
 
-    if (!sock->local_port) {
-        int bound = -1;
-        for (uint32_t port = 49152; port <= 65535; ++port) {
-            if (!tcp_bind(sock, (uint16_t)port)) {
-                bound = 0;
-                break;
-            }
-        }
-        if (bound) return -EADDRINUSE;
-    }
+    if (!sock->local_port && tcp_bind_ephemeral(sock) != 0) return -EADDRINUSE;
 
+    if (sock->native_posix && !sock->active_recv_buffer) {
+        sock->active_recv_buffer =
+            kmalloc(TCP_ACTIVE_RECV_SIZE + TCP_ACTIVE_RX_BITMAP_SIZE);
+        if (!sock->active_recv_buffer) return -ENOBUFS;
+    }
+    if (sock->active_recv_buffer)
+        memset(sock->active_recv_buffer + TCP_ACTIVE_RECV_SIZE, 0,
+               TCP_ACTIVE_RX_BITMAP_SIZE);
+    sock->recv_head = 0;
+    sock->recv_tail = 0;
+    sock->recv_count = 0;
+    sock->recv_pending = 0;
+    sock->recv_fin_pending = false;
     for (int i = 0; i < 4; ++i) sock->remote_ip[i] = remote_ip[i];
     sock->remote_port = remote_port;
     sock->seq = ((uint32_t)timer_get_ticks() * 1103515245u) ^
@@ -1117,7 +1255,7 @@ int tcp_connect_start(tcp_socket_t* sock, const uint8_t remote_ip[4],
     sock->socket_error = 0;
     sock->read_shutdown = false;
     sock->write_shutdown = false;
-    sock->window = TCP_RECV_BUFFER_SIZE;
+    sock->window = tcp_recv_capacity(sock);
     sock->state = TCP_STATE_SYN_SENT;
 
     if (!tcp_send_packet(sock, TCP_FLAG_SYN, NULL, 0)) {
@@ -1149,9 +1287,11 @@ int tcp_recv(tcp_socket_t* sock, uint8_t* buf, int len)
     
     /* Lire autant de données que possible (non-bloquant) */
     int read = 0;
+    uint16_t capacity = tcp_recv_capacity(sock);
+    const uint8_t* storage = tcp_recv_storage(sock);
     while (read < len && sock->recv_count > 0) {
-        buf[read] = sock->recv_buffer[sock->recv_tail];
-        sock->recv_tail = (sock->recv_tail + 1) % TCP_RECV_BUFFER_SIZE;
+        buf[read] = storage[sock->recv_tail];
+        sock->recv_tail = (sock->recv_tail + 1) % capacity;
         sock->recv_count--;
         read++;
     }

@@ -25,23 +25,25 @@ static void *worker(void *argument) {
 }
 
 int main(void) {
+  enum { expected_limit = 128 };
   struct rlimit limit;
   CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0);
-  CHECK(limit.rlim_cur == 32 && limit.rlim_max == 32);
-  int descriptors[32], count = 0;
-  while (count < 32) {
+  CHECK(limit.rlim_cur == expected_limit && limit.rlim_max == expected_limit);
+  int descriptors[expected_limit], count = 0;
+  while (count < expected_limit) {
     int fd = open("/", O_RDONLY);
     if (fd < 0) break;
     descriptors[count++] = fd;
   }
-  CHECK(count <= 29);
+  CHECK(count > 32 && count <= expected_limit - 3);
   CHECK(errno == EMFILE);
   while (count) CHECK(close(descriptors[--count]) == 0);
   limit.rlim_cur = 16;
   errno = 0;
   CHECK(setrlimit(RLIMIT_NOFILE, &limit) == -1 && errno == ENOTSUP);
-  CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur == 32);
-  limit.rlim_cur = 33;
+  CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
+        limit.rlim_cur == expected_limit);
+  limit.rlim_cur = expected_limit + 1;
   CHECK(setrlimit(RLIMIT_NOFILE, &limit) == -1 && errno == EINVAL);
   CHECK(getrlimit(RLIMIT_DATA, &limit) == 0 &&
         limit.rlim_cur == RLIM_INFINITY && limit.rlim_max == RLIM_INFINITY);

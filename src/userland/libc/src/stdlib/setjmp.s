@@ -35,10 +35,9 @@ __longjmp_chk:
     mov rsp, [rdi+48] ; Restore stack pointer
     mov rdx, [rdi+56] ; Return address
     
-    mov rax, rsi
-    test rax, rax
-    jnz .ret
-    inc rax      ; if val is 0, return 1
-.ret:
-    mov [rsp], rdx ; Put return address on stack
-    ret
+    mov eax, esi
+    test eax, eax
+    jnz .resume
+    inc eax      ; if val is 0, return 1
+.resume:
+    jmp rdx      ; rsp already points to the caller's stack

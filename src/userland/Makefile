@@ -13,12 +13,6 @@ LIBM = libm/libm.a
 RUNTIME_LIBS = --start-group $(LIBC) $(LIBM) --end-group
 CRT0 = $(LIBC_DIR)/crt0.o
 
-# Sources GUI de base
-GUI_SRC = gui/render.c gui/font.c gui/fonts/roboto.c gui/freetype_wrapper.c gui/fonts/system_font.c gui/compositor.c gui/wm.c gui/menubar.c gui/dock.c gui/events.c gui/gui.c gui/batch_render.c gui/hw_accel.c gui/vsync.c
-
-# Sources des composants UI
-COMPONENTS_SRC = gui/components/component.c gui/components/label.c gui/components/button.c gui/components/panel.c
-
 # Sources FreeType - Base (essentiel)
 FREETYPE_BASE = gui/freetype/src/base/ftbase.c gui/freetype/src/base/ftinit.c gui/freetype/src/base/ftsystem.c gui/freetype/src/base/ftdebug.c gui/freetype/src/base/ftbbox.c gui/freetype/src/base/ftbitmap.c gui/freetype/src/base/ftglyph.c gui/freetype/src/base/ftmm.c gui/freetype/src/gzip/ftgzip.c
 
@@ -45,9 +39,6 @@ FREETYPE_RASTER = gui/freetype/src/raster/raster.c
 # Toutes les sources FreeType
 FREETYPE_SRC = $(FREETYPE_BASE) $(FREETYPE_TRUETYPE) $(FREETYPE_SMOOTH) $(FREETYPE_AUTOFIT) $(FREETYPE_PSNAMES) $(FREETYPE_PSAUX) $(FREETYPE_PSHINTER) $(FREETYPE_SFNT) $(FREETYPE_RASTER)
 
-# Tous les objets GUI
-GUI_OBJ = $(GUI_SRC:.c=.o) $(COMPONENTS_SRC:.c=.o) $(FREETYPE_SRC:.c=.o)
-
 # Liste des utilitaires dans cmd/
 CMDS = sh echo pwd cd cat ls mkdir touch rm rmdir meminfo ps ping wget httpd
 BIN_DIR = bin
@@ -55,14 +46,16 @@ CMD_BINS = $(addprefix $(BIN_DIR)/, $(CMDS))
 
 LIBGUI_OBJ = libgui/gui.o libgui/draw.o
 LIBGUI = libgui/libgui.a
-BROWSER_OBJ = browser/main.o browser/url.o browser/http.o browser/html.o browser/render.o gui/fonts/roboto.o
-DESKTOP_OBJ = desktop/main.o desktop/render.o desktop/wm.o desktop/launcher.o gui/fonts/roboto.o
+DESKTOP_OBJ = desktop/main.o desktop/render.o desktop/font.o desktop/wm.o desktop/launcher.o \
+              gui/fonts/roboto.o gui/freetype_wrapper.o gui/render.o $(FREETYPE_SRC:.c=.o)
+DESKTOP_FONT_TEST_OBJ = desktop/font-test.o desktop/font.o gui/fonts/roboto.o \
+                        gui/freetype_wrapper.o gui/render.o $(FREETYPE_SRC:.c=.o)
 
-all: libc_build $(LIBM) libm_build threads-test crash-test fork-test exec-test mmap-test simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test rusage-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test crt-cxx-test tls-cxx-test gui_app gui-test desktop_app gui-demo browser sh ls cat mkdir touch rm rmdir meminfo $(CMD_BINS)
+all: libc_build $(LIBM) libm_build threads-test crash-test fork-test exec-test mmap-test gpu-test desktop-gpu-test net-info-test simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test rusage-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test crt-cxx-test tls-cxx-test desktop_app gui-demo sh ls cat mkdir touch rm rmdir meminfo $(CMD_BINS)
 
 # Force libc build
 all: env-test uname-test
-all: posix-file-test pipe-test socket-test inet-test entropy-test
+all: posix-file-test pipe-test socket-test udp-test inet-test entropy-test
 all: stdio-file-test positional-io-test
 all: path-match-test
 all: mincore-test
@@ -70,6 +63,7 @@ all: system-info-test
 all: vector-io-test shared-memory-test resource-test native-compat-test
 all: fs-attributes-test
 all: msync-test
+all: cow-test
 all: process-control-test
 all: path-ops-test
 all: stack-protector-test stack-protector-driver
@@ -78,8 +72,10 @@ all: unix-socket-test
 all: epoll-test
 all: ipc-poll-test
 all: int128-runtime-test
+all: lock-test
+all: smp-test
 
-unix-socket-test epoll-test ipc-poll-test int128-runtime-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
+unix-socket-test epoll-test ipc-poll-test int128-runtime-test lock-test smp-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
 	$(LD) -T linker.ld -o $@ $(CRT0) $< $(RUNTIME_LIBS)
 
 base-math-test.o: base-math-test.c
@@ -91,7 +87,7 @@ stack-protector-test.o: stack-protector-test.c
 stack-protector-test stack-protector-driver base-math-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
 	$(LD) -T linker.ld -o $@ $(CRT0) $< $(RUNTIME_LIBS)
 
-posix-file-test pipe-test socket-test inet-test entropy-test stdio-file-test positional-io-test path-match-test mincore-test system-info-test vector-io-test shared-memory-test resource-test native-compat-test fs-attributes-test msync-test process-control-test path-ops-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
+posix-file-test pipe-test socket-test udp-test inet-test entropy-test stdio-file-test positional-io-test path-match-test mincore-test system-info-test vector-io-test shared-memory-test resource-test native-compat-test fs-attributes-test msync-test cow-test process-control-test path-ops-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
 	$(LD) -T linker.ld -o $@ $(CRT0) $< $(RUNTIME_LIBS)
 
 env-test: env-test.o $(CRT0) $(LIBC) $(LIBM)
@@ -137,6 +133,15 @@ exec-test: libc_build $(LIBM) exec-test.o
 mmap-test: libc_build $(LIBM) mmap-test.o
 	$(LD) -T linker.ld -o mmap-test $(CRT0) mmap-test.o $(RUNTIME_LIBS)
 
+gpu-test: libc_build $(LIBM) gpu-test.o
+	$(LD) -T linker.ld -o gpu-test $(CRT0) gpu-test.o $(RUNTIME_LIBS)
+
+desktop-gpu-test: libc_build $(LIBM) desktop-gpu-test.o
+	$(LD) -T linker.ld -o desktop-gpu-test $(CRT0) desktop-gpu-test.o $(RUNTIME_LIBS)
+
+net-info-test: libc_build $(LIBM) net-info-test.o
+	$(LD) -T linker.ld -o net-info-test $(CRT0) net-info-test.o $(RUNTIME_LIBS)
+
 simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test rusage-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
 	$(LD) -T linker.ld -o $@ $(CRT0) $< $(RUNTIME_LIBS)
 
@@ -148,9 +153,6 @@ crt-cxx-test.o tls-cxx-test.o: %.o: %.cc
 
 simd-context-test.o tls-test.o time-test.o pthread-test.o: %.o: %.c runtime-test.h
 	$(RUNTIME_CC) $(CFLAGS) -ftls-model=local-exec -c $< -o $@
-
-gui_app: libc_build $(LIBM) $(GUI_OBJ)
-	$(LD) -T linker.ld -o gui_app $(CRT0) $(GUI_OBJ) $(RUNTIME_LIBS)
 
 sh: libc_build $(LIBM) sh.o
 	$(LD) -T linker.ld -o sh $(CRT0) sh.o $(RUNTIME_LIBS)
@@ -176,27 +178,26 @@ rmdir: libc_build $(LIBM) rmdir.o
 meminfo: libc_build $(LIBM) meminfo.o
 	$(LD) -T linker.ld -o meminfo $(CRT0) meminfo.o $(RUNTIME_LIBS)
 
-gui-test: libc_build $(LIBM) $(GUI_OBJ)
-	$(LD) -T linker.ld -o gui-test $(CRT0) $(GUI_OBJ) $(RUNTIME_LIBS)
-
 $(LIBGUI): $(LIBGUI_OBJ)
 	ar rcs $@ $^
 
 desktop_app: libc_build $(LIBM) $(DESKTOP_OBJ)
 	$(LD) -T linker.ld -o desktop_app $(CRT0) $(DESKTOP_OBJ) $(RUNTIME_LIBS)
 
+desktop-font-test: libc_build $(LIBM) $(DESKTOP_FONT_TEST_OBJ)
+	$(LD) -T linker.ld -o $@ $(CRT0) $(DESKTOP_FONT_TEST_OBJ) $(RUNTIME_LIBS)
+
+desktop-wm-test: libc_build $(LIBM) desktop/wm-test.o desktop/wm.o
+	$(LD) -T linker.ld -o $@ $(CRT0) desktop/wm-test.o desktop/wm.o $(RUNTIME_LIBS)
+
+desktop/main.o desktop/render.o desktop/font.o desktop/wm.o desktop/launcher.o \
+desktop/font-test.o desktop/wm-test.o: desktop/desktop.h
+desktop/font-test.o desktop/font.o desktop/render.o: desktop/font.h
+desktop/font-test.o desktop/font.o gui/freetype_wrapper.o: gui/freetype_wrapper.h
+desktop/font.o: gui/render.h
+
 gui-demo: libc_build $(LIBM) gui-demo.o $(LIBGUI)
 	$(LD) -T linker.ld -o gui-demo $(CRT0) gui-demo.o $(LIBGUI) $(RUNTIME_LIBS)
-
-# Tests du moteur web sur l'hote (gcc natif, ASan/UBSan) : make browser-host-test
-browser-host-test:
-	gcc -std=gnu99 -Wall -Wextra -g -fsanitize=address,undefined -o browser/web-test browser/web-test.c browser/url.c browser/http.c browser/html.c browser/render.c gui/fonts/roboto.c
-	./browser/web-test
-
-.PHONY: browser-host-test
-
-browser: libc_build $(LIBM) $(LIBGUI) $(BROWSER_OBJ)
-	$(LD) -T linker.ld -o browser/browser $(CRT0) $(BROWSER_OBJ) $(LIBGUI) $(RUNTIME_LIBS)
 
 cmd/%.o: cmd/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -207,7 +208,7 @@ cmd/%.o: cmd/%.c
 clean:
 	$(MAKE) -C libm clean
 	rm -f env-test uname-test
-	rm -f posix-file-test pipe-test socket-test inet-test entropy-test
+	rm -f posix-file-test pipe-test socket-test udp-test inet-test entropy-test
 	rm -f stdio-file-test
 	rm -f positional-io-test
 	rm -f path-match-test
@@ -216,6 +217,7 @@ clean:
 	rm -f vector-io-test shared-memory-test resource-test native-compat-test
 	rm -f fs-attributes-test
 	rm -f msync-test
+	rm -f cow-test
 	rm -f process-control-test
 	rm -f path-ops-test
 	rm -f stack-protector-test stack-protector-driver
@@ -223,9 +225,11 @@ clean:
 	rm -f unix-socket-test
 	rm -f epoll-test ipc-poll-test
 	rm -f int128-runtime-test
+	rm -f lock-test
+	rm -f smp-test
 	rm -f simd-context-test tls-test time-test pthread-test pthread-rwlock-test semaphore-test pthread-attr-test thread-id-test calendar-test libc-common-test libm-complete-test fd-io-test fs-metadata-test strtod-test printf-test wide-format-test crt-cxx-test tls-cxx-test
-	rm -rf bin cmd/*.o *.o threads-test crash-test fork-test exec-test mmap-test gui_app gui/*.o gui/fonts/*.o gui/components/*.o
-	rm -f browser/browser browser/*.o browser/web-test sh ls cat mkdir touch rm rmdir meminfo gui-test desktop_app gui-demo desktop/*.o libgui/*.o libgui/libgui.a
+	rm -rf bin cmd/*.o *.o threads-test crash-test fork-test exec-test mmap-test gpu-test desktop-gpu-test net-info-test gui/*.o gui/fonts/*.o
+	rm -f sh ls cat mkdir touch rm rmdir meminfo desktop_app desktop-font-test desktop-wm-test gui-demo desktop/*.o libgui/*.o libgui/libgui.a
 	find gui/freetype/src -name "*.o" -delete
 	$(MAKE) -C $(LIBC_DIR) clean
 

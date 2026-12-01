@@ -1,0 +1,43 @@
+diff --git a/content/shell/app/shell_main.cc b/content/shell/app/shell_main.cc
+--- a/content/shell/app/shell_main.cc
++++ b/content/shell/app/shell_main.cc
+@@ -6,5 +6,12 @@
+ #include "content/public/app/content_main.h"
+ #include "content/shell/app/shell_main_delegate.h"
+ 
++#if BUILDFLAG(IS_ALOS)
++#include "base/base_paths.h"
++#include "base/check.h"
++#include "base/files/file_path.h"
++#include "base/path_service.h"
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+ #include "base/win/dark_mode_support.h"
+@@ -93,6 +100,12 @@
+ #else
+ 
+ int main(int argc, const char** argv) {
++#if BUILDFLAG(IS_ALOS)
++  // ICU, the resource pack and the V8 snapshots share this installation path.
++  CHECK(base::PathService::OverrideAndCreateIfNeeded(
++      base::DIR_ASSETS, base::FilePath("/share/chromium"),
++      /*is_absolute=*/true, /*create=*/false));
++#endif
+   content::ShellMainDelegate delegate;
+   content::ContentMainParams params(&delegate);
+   params.argc = argc;
+diff --git a/content/shell/BUILD.gn b/content/shell/BUILD.gn
+--- a/content/shell/BUILD.gn
++++ b/content/shell/BUILD.gn
+@@ -764,6 +764,10 @@ executable("content_shell") {
+       "//tools/v8_context_snapshot",
+     ]
+ 
++    if (is_alos) {
++      deps += [ "//base" ]
++    }
++
+     if (is_win) {
+       deps += [
+         "//base",

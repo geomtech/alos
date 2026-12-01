@@ -1,0 +1,19 @@
+diff --git a/content/shell/common/shell_paths.cc b/content/shell/common/shell_paths.cc
+--- a/content/shell/common/shell_paths.cc
++++ b/content/shell/common/shell_paths.cc
+@@ -33,8 +33,13 @@
+   std::unique_ptr<base::Environment> env(base::Environment::Create());
+   base::FilePath config_dir(base::nix::GetXDGDirectory(
+       env.get(), base::nix::kXdgConfigHomeEnvVar, base::nix::kDotConfigDir));
+-  *result = config_dir.Append("content_shell");
+-#elif BUILDFLAG(IS_APPLE)
++  *result = config_dir.Append("content_shell");
++#elif BUILDFLAG(IS_ALOS)
++  if (!base::PathService::Get(base::DIR_HOME, result) || !result->IsAbsolute()) {
++    return false;
++  }
++  *result = result->Append(".config").Append("content_shell");
++#elif BUILDFLAG(IS_APPLE)
+   CHECK(base::PathService::Get(base::DIR_APP_DATA, result));
+   *result = result->Append("Chromium Content Shell");
+ #elif BUILDFLAG(IS_ANDROID)

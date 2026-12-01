@@ -1,0 +1,66 @@
+diff --git a/net/disk_cache/disk_cache.cc b/net/disk_cache/disk_cache.cc
+--- a/net/disk_cache/disk_cache.cc
++++ b/net/disk_cache/disk_cache.cc
+@@ -130,8 +130,8 @@
+ 
+ CacheCreator::~CacheCreator() = default;
+ 
+-void CacheCreator::Run() {
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++void CacheCreator::Run() {
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_ALOS)
+   static const bool kSimpleBackendIsDefault = true;
+ #else
+   static const bool kSimpleBackendIsDefault = false;
+diff --git a/net/disk_cache/backend_experiment.h b/net/disk_cache/backend_experiment.h
+--- a/net/disk_cache/backend_experiment.h
++++ b/net/disk_cache/backend_experiment.h
+@@ -14,8 +14,8 @@
+ // True if the current platform already uses Simple disk cache backend by
+ // default.
+ constexpr bool IsSimpleBackendEnabledByDefaultPlatform() {
+-  return BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) ||
+-         BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_MAC);
++  return BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) ||
++         BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_ALOS);
+ }
+ 
+ // True if assigned to any of disk cache backend experiment groups.
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -1919,8 +1919,8 @@
+ StoragePartitionImpl::GetProtoDatabaseProvider() {
+   if (!proto_database_provider_) {
+     proto_database_provider_ =
+-        std::make_unique<leveldb_proto::ProtoDatabaseProvider>(partition_path_,
+-                                                               is_in_memory());
++        std::make_unique<leveldb_proto::ProtoDatabaseProvider>(
++            partition_path_, is_in_memory() || BUILDFLAG(IS_ALOS));
+   }
+   return proto_database_provider_.get();
+ }
+@@ -3631,8 +3631,11 @@
+           network::features::kCompressionDictionaryTransportBackend) &&
+       GetContentClient()->browser()->AllowCompressionDictionaryTransport(
+           browser_context_)) {
+-    context_params->shared_dictionary_enabled = true;
+-    if (!is_in_memory()) {
++    context_params->shared_dictionary_enabled = true;
++    // ALOS does not yet support the file locks used by the on-disk store.
++    const bool persist_shared_dictionary =
++        !is_in_memory() && !BUILDFLAG(IS_ALOS);
++    if (persist_shared_dictionary) {
+       // Some callers may already initialize NetworkContextFilePaths, and we
+       // don't want to overwrite them.
+       if (!context_params->file_paths) {
+@@ -3644,7 +3647,8 @@
+     }
+     if (context_params->shared_dictionary_cache_max_size == 0u) {
+       CalculateAndSetSharedDictionaryCacheMaxSize(
+-          GetWeakPtr(), is_in_memory() ? base::FilePath() : partition_path_);
++          GetWeakPtr(),
++          persist_shared_dictionary ? partition_path_ : base::FilePath());
+     }
+   }
+ 

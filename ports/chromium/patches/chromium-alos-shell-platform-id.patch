@@ -1,0 +1,63 @@
+diff --git a/components/update_client/update_query_params.cc b/components/update_client/update_query_params.cc
+--- a/components/update_client/update_query_params.cc
++++ b/components/update_client/update_query_params.cc
+@@ -37,9 +37,11 @@
+     "linux";
+ #elif BUILDFLAG(IS_FUCHSIA)
+     "fuchsia";
+-#elif BUILDFLAG(IS_OPENBSD)
+-    "openbsd";
+-#else
++#elif BUILDFLAG(IS_OPENBSD)
++    "openbsd";
++#elif BUILDFLAG(IS_ALOS)
++    "alos";
++#else
+ #error "unknown os"
+ #endif
+ 
+diff --git a/components/webui/flags/flags_state.h b/components/webui/flags/flags_state.h
+--- a/components/webui/flags/flags_state.h
++++ b/components/webui/flags/flags_state.h
+@@ -53,8 +53,9 @@
+ 
+   // Flags marked with this are internal to the flags system. Never set this on
+   // a manually-added flag.
+-  kFlagInfrastructure = 1 << 10,
+-};
++  kFlagInfrastructure = 1 << 10,
++  kOsAlos = 1 << 11,
++};
+ 
+ // A flag controlling the behavior of the |ConvertFlagsToSwitches| function -
+ // whether it should add the sentinel switches around flags.
+diff --git a/components/webui/flags/flags_state.cc b/components/webui/flags/flags_state.cc
+--- a/components/webui/flags/flags_state.cc
++++ b/components/webui/flags/flags_state.cc
+@@ -67,8 +67,9 @@
+     {kOsMac, "Mac"},         {kOsWin, "Windows"},
+     {kOsLinux, "Linux"},     {kOsCrOS, "ChromeOS"},
+     {kOsAndroid, "Android"}, {kOsCrOSOwnerOnly, "ChromeOS (owner only)"},
+-    {kOsIos, "iOS"},         {kOsFuchsia, "Fuchsia"},
+-};
++    {kOsIos, "iOS"},         {kOsFuchsia, "Fuchsia"},
++    {kOsAlos, "ALOS"},
++};
+ 
+ // Adds a |StringValue| to |list| for each platform where |bitmask| indicates
+ // whether the entry is available on that platform.
+@@ -786,9 +787,11 @@
+   return kOsLinux;
+ #elif BUILDFLAG(IS_ANDROID)
+   return kOsAndroid;
+-#elif BUILDFLAG(IS_FUCHSIA)
+-  return kOsFuchsia;
+-#else
++#elif BUILDFLAG(IS_FUCHSIA)
++  return kOsFuchsia;
++#elif BUILDFLAG(IS_ALOS)
++  return kOsAlos;
++#else
+ #error Unknown platform
+ #endif
+ }
