@@ -32,6 +32,7 @@ int unlink(const char *pathname);
 int unlinkat(int dirfd, const char *path, int flags);
 int symlink(const char *target, const char *path);
 int link(const char *old_path, const char *new_path);
+int linkat(int old_dirfd, const char *old_path, int new_dirfd, const char *new_path, int flags);
 ssize_t readlink(const char *path, char *buffer, size_t size);
 long pathconf(const char *path, int name);
 off_t lseek(int fd, off_t offset, int whence);

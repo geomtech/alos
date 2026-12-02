@@ -46,6 +46,15 @@ int ftruncate(int fd, off_t length) {
   return (int)fd_result(syscall2(SYS_FTRUNCATE, fd, length));
 }
 
+int fallocate(int fd, int mode, off_t offset, off_t length) {
+  return (int)fd_result(syscall4(SYS_FALLOCATE, fd, mode, offset, length));
+}
+
+int posix_fallocate(int fd, off_t offset, off_t length) {
+  long result = syscall4(SYS_FALLOCATE, fd, 0, offset, length);
+  return result < 0 ? (int)-result : 0;
+}
+
 int ftruncate64(int fd, int64_t length) {
   return ftruncate(fd, (off_t)length);
 }

@@ -14,7 +14,7 @@ il reste incomplet et ne constitue pas un port Chromium acheve.
 | Processus | ELF64 statiques, espaces de pages distincts, `fork` (copy-on-write, thread appelant seul), `execve`, `waitpid`. Waitpid renvoie encore le statut ALOS brut. |
 | VM | Pages physiques PMM, tables x86-64, heap `brk`, mappings framebuffer et objets SHM. Le nouveau gestionnaire de regions ajoute mmap sparse et les protections. |
 | Threads | Preemption Ring 3 effective, FIFO, etat x87/SSE/AVX et FS sauvegarde par thread. Futex prive et pthread de base sont implementes/testes ; AP executent le code Ring 3 des threads (SMP maitre/esclave : tout le noyau, appels systeme compris, reste sur le BSP ; voir `docs/SMP.md`), pas de futex interprocessus. |
-| Fichiers | VFS/Ext2, offsets partages fork/dup, CLOEXEC, lseek/pread/pwrite/ftruncate, fcntl partiel, repertoires et stat. Stdio non bufferise : fopen/fdopen r/w/a/+ et fseek/ftell reels. Offset VFS borne a 32 bits ; verrous consultatifs fcntl F_GETLK/F_SETLK/F_SETLKW et flock sur fichiers reguliers ; positionnement relatif avec pushback wide limite. |
+| Fichiers | VFS/Ext4 (journal JBD2, extents, metadata_csum ; voir `docs/ext4.md`), suivi des liens symboliques, liens physiques, rename atomique, offsets partages fork/dup, CLOEXEC, lseek/pread/pwrite/ftruncate, fcntl partiel, repertoires et stat. Stdio non bufferise : fopen/fdopen r/w/a/+ et fseek/ftell reels. Offsets VFS 64 bits (fichiers creux au-dela de 4 Gio) ; verrous consultatifs fcntl F_GETLK/F_SETLK/F_SETLKW et flock sur fichiers reguliers ; positionnement relatif avec pushback wide limite. |
 | IPC | Canaux natifs nommes, attente bloquante, transfert d'objets SHM ; socketpair AF_UNIX stream anonyme et SCM_RIGHTS sont disponibles. Ce protocole n'est pas Mojo complet : sockets Unix nommees et identifiants du pair restent absents. |
 | GUI | `/bin/gui` est le desktop userland. libgui cree des fenetres, presente des surfaces SHM et recoit des evenements via l'IPC natif. Un backend Ozone ALOS experimental l'utilise sans X11/Wayland. |
 | Reseau | Pile Ethernet/IPv4/TCP/DNS/DHCP et outils natifs. socket/bind/listen/accept/connect/send/recv, poll, un sous-ensemble epoll, AF_UNIX socketpair/SCM_RIGHTS et getaddrinfo IPv4/DNS sont disponibles, ainsi que des sockets UDP AF_INET SOCK_DGRAM natifs (unicast, sans broadcast/multicast) ; setsockopt, IPv6 et les sockets Unix nommes restent incomplets. |
@@ -869,10 +869,11 @@ Le test natif `path-ops-test` et le runtime/fleet qemu64 dans `path-ops-vm`
 valident les operations relatives a un FD de repertoire, independantes du
 cwd, openat/fstatat/unlinkat et O_NOFOLLOW. realpath valide d'abord la
 traversee du filesystem avant de normaliser les composants. Les liens
-symboliques courts Ext2 sont crees/lus, mais leur suivi reste ENOTSUP.
-rename fonctionne dans le meme repertoire vers un nom inexistant tenant
-dans l'enregistrement ; remplacement, deplacement de repertoire et
-transaction inter-repertoires sont refuses avant mutation. chmod retourne
+symboliques Ext4 courts (dans l'inode) et longs (bloc de donnees) sont crees,
+lus et suivis (40 liens au plus, ELOOP) ; realpath les resout composant par
+composant. rename remplace atomiquement la destination et deplace fichiers
+et repertoires entre parents (".." et compteurs de liens mis a jour, cwd des
+processus deplaces) ; link/linkat creent des liens physiques. chmod retourne
 ENOTSUP sans changer les bits : l'identite et les permissions ne sont pas
 encore enforcees. Un repertoire ouvert puis supprime reste accessible
 jusqu'a fermeture, sans permettre de nouvelles creations dedans.

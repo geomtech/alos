@@ -54,7 +54,7 @@ typedef enum {
 typedef struct open_file_description {
     file_type_t type;           /* Type of file */
     uint32_t    flags;          /* Open flags (O_RDONLY, etc.) */
-    uint32_t    position;       /* Shared offset after fork() */
+    uint64_t    position;       /* Shared offset after fork() */
     
     union {
         void*               vfs_node;   /* VFS node (for FILE_TYPE_FILE) */
@@ -116,6 +116,7 @@ int64_t file_description_write_user(open_file_description_t* description,
 int64_t file_description_pread_user(open_file_description_t*, void*, uint64_t, int64_t);
 int64_t file_description_pwrite_user(open_file_description_t*, const void*, uint64_t, int64_t);
 int file_description_resize(open_file_description_t*, int64_t length);
+int file_description_allocate(open_file_description_t*, int mode, int64_t offset, int64_t length);
 int64_t file_description_seek(open_file_description_t* description,
                               int64_t offset, int whence);
 int file_description_size(open_file_description_t* description, int64_t* size);

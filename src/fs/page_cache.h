@@ -31,11 +31,11 @@ int page_cache_writeback(page_cache_t *cache, uint64_t first, uint64_t count,
 
 /* Hooks read/write/resize, appeles avec file_io_lock tenu. */
 page_cache_t *page_cache_lookup(struct vfs_node *node);
-void page_cache_copy_out(page_cache_t *cache, uint32_t offset, uint32_t length,
+void page_cache_copy_out(page_cache_t *cache, uint64_t offset, uint32_t length,
                          uint8_t *buffer);
-void page_cache_copy_in(page_cache_t *cache, uint32_t offset, uint32_t length,
+void page_cache_copy_in(page_cache_t *cache, uint64_t offset, uint32_t length,
                         const uint8_t *buffer);
-void page_cache_truncate(page_cache_t *cache, uint32_t length);
+void page_cache_truncate(page_cache_t *cache, uint64_t length);
 
 /* Copie length octets de la page index si elle est residente dans le cache du
  * fichier (donnees les plus recentes, y compris mmap non synchronise). Sans

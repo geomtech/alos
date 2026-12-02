@@ -66,6 +66,7 @@ all: msync-test
 all: cow-test
 all: process-control-test
 all: path-ops-test
+all: ext4-test
 all: stack-protector-test stack-protector-driver
 all: base-math-test
 all: unix-socket-test
@@ -87,7 +88,7 @@ stack-protector-test.o: stack-protector-test.c
 stack-protector-test stack-protector-driver base-math-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
 	$(LD) -T linker.ld -o $@ $(CRT0) $< $(RUNTIME_LIBS)
 
-posix-file-test pipe-test socket-test udp-test inet-test entropy-test stdio-file-test positional-io-test path-match-test mincore-test system-info-test vector-io-test shared-memory-test resource-test native-compat-test fs-attributes-test msync-test cow-test process-control-test path-ops-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
+posix-file-test pipe-test socket-test udp-test inet-test entropy-test stdio-file-test positional-io-test path-match-test mincore-test system-info-test vector-io-test shared-memory-test resource-test native-compat-test fs-attributes-test msync-test cow-test process-control-test path-ops-test ext4-test: %: %.o $(CRT0) $(LIBC) $(LIBM)
 	$(LD) -T linker.ld -o $@ $(CRT0) $< $(RUNTIME_LIBS)
 
 env-test: env-test.o $(CRT0) $(LIBC) $(LIBM)
@@ -220,6 +221,7 @@ clean:
 	rm -f cow-test
 	rm -f process-control-test
 	rm -f path-ops-test
+	rm -f ext4-test
 	rm -f stack-protector-test stack-protector-driver
 	rm -f base-math-test
 	rm -f unix-socket-test

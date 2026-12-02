@@ -1610,6 +1610,29 @@ void process_reap(process_t *proc) {
   }
 }
 
+/* Apres le renommage d'un repertoire, deplace les cwd (stockes comme chemins
+ * canoniques) qui pointent dans l'ancien sous-arbre. */
+void process_rename_cwds(const char *old_path, const char *new_path) {
+  size_t old_length = strlen(old_path), new_length = strlen(new_path);
+  if (old_length <= 1) return;
+  uint64_t flags = process_lock();
+  process_t *process = process_list;
+  if (process) {
+    do {
+      if (!strncmp(process->cwd, old_path, old_length) &&
+          (process->cwd[old_length] == 0 || process->cwd[old_length] == '/')) {
+        size_t tail = strlen(process->cwd + old_length);
+        if (new_length + tail < sizeof(process->cwd)) {
+          memmove(process->cwd + new_length, process->cwd + old_length, tail + 1);
+          memcpy(process->cwd, new_path, new_length);
+        }
+      }
+      process = process->next;
+    } while (process && process != process_list);
+  }
+  process_unlock(flags);
+}
+
 static process_t *native_find_process_locked(int pid) {
     if (!process_list) return NULL;
     process_t *process = process_list;

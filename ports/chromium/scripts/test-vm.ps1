@@ -38,7 +38,12 @@ param(
     [string]$Accel = "tcg",
     [string]$Qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe",
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) ("alos-vm-" + [guid]::NewGuid())),
-    [int]$TimeoutSeconds = 180
+    [int]$TimeoutSeconds = 180,
+    # Taille de bloc ext4 de l'image de test (0 : choix de mkfs.ext4).
+    [ValidateSet(0, 1024, 2048, 4096)][int]$BlockSize = 0,
+    # Commit JBD2 sans checkpoint : le journal reste plein a l'arret brutal
+    # de QEMU, ce qui verifie le rejeu par e2fsck.
+    [switch]$JournalReplayTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -257,6 +262,7 @@ smp-test
 ls /bin
 ping 10.0.2.2 -c 1
 net-info-test
+ext4-test
 echo vm-suite-complete
 "@
 if ($Runtime) {
@@ -472,21 +478,25 @@ try {
             Measure-Object -Property Length -Sum).Sum
         [long][Math]::Max(160MB, $payloadBytes + 96MB)
     } elseif ($V8SmokePath) { "160M" } else { "64M" }
-    # Un bloc de 4 Kio garde le binaire dans la plage des blocs indirects doubles.
-    $mkfsExt2 = if ($ContentShellPath) { "mkfs.ext2 -b 4096" } else { "mkfs.ext2" }
+    # Ext4 par defaut (journal, extents, metadata_csum). Les petites images
+    # utilisent des blocs de 1 Kio, celles de content_shell des blocs de 4 Kio :
+    # les deux tailles de bloc restent couvertes.
+    $mkfsExt4 = if ($BlockSize) { "mkfs.ext4 -b $BlockSize" }
+        elseif ($ContentShellPath) { "mkfs.ext4 -b 4096" } else { "mkfs.ext4" }
     # Les guillemets imbriques d'un argument `sh -c` sont alteres par le
     # passage d'arguments natifs selon la version de PowerShell : le script
     # de staging est donc ecrit dans le repertoire d'artefacts.
     [IO.File]::WriteAllText((Join-Path $output "stage-image.sh"), (@(
         'set -e',
         "truncate -s $imageSize /artifacts/test.disk",
-        "$mkfsExt2 -q -F -d fs_root /artifacts/test.disk",
+        "$mkfsExt4 -q -F -d fs_root /artifacts/test.disk",
         'debugfs -w -R "rm /config/startup.sh" /artifacts/test.disk',
         'debugfs -w -R "write /artifacts/startup.sh /config/startup.sh" /artifacts/test.disk',
         'for name in wide-io-valid wide-io-output wide-io-invalid wide-io-incomplete fd-io-data fd-io-zero; do',
         '  debugfs -w -R "write /artifacts/$name /$name" /artifacts/test.disk',
         'done',
-        'debugfs -w -f /artifacts/metadata.commands /artifacts/test.disk'
+        'debugfs -w -f /artifacts/metadata.commands /artifacts/test.disk',
+        $(if ($JournalReplayTest) { 'debugfs -w -R "write /dev/null /.ext4-replay-test" /artifacts/test.disk' } else { 'true' })
     ) -join "`n") + "`n")
     docker run --rm -v "${repo}:/root/env" -v "${output}:/artifacts" -w /root/env alos-build `
         sh /artifacts/stage-image.sh *> (Join-Path $output "image.log")
@@ -834,6 +844,10 @@ try {
     )) {
         if (-not $text.Contains($marker)) { throw "Resultat manquant '$marker' : $log" }
     }
+    if (-not $Runtime -and -not $text.Contains("ext4-test: PASS")) {
+        throw "Resultat manquant 'ext4-test: PASS' : $log"
+    }
+    if ($text.Contains("ext4-test: FAIL")) { throw "Regression ext4 : $log" }
     if ($text.Contains("mmap-test: FAIL") -or $text.Contains("fork-test: FAIL") -or $text.Contains("cow-test: FAIL") -or $text.Contains("cow-test: child FAIL") -or $text.Contains("smp-test: FAIL") -or
         $text.Contains("exec-test: FAIL")) { throw "Regression detectee : $log" }
     }
@@ -976,6 +990,33 @@ try {
         }
     } finally { $process.Dispose() }
 }
+# Coherence ext4 apres l'arret brutal de QEMU : rejeu du journal par
+# e2fsck (format JBD2 produit par ALOS), puis verification complete en
+# lecture seule. L'inode volontairement malforme de la fixture metadata
+# (fichier regulier dont le mode annonce un repertoire) retrouve son mode
+# d'origine avant la verification.
+$previousErrorActionPreference = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    [IO.File]::WriteAllText((Join-Path $output "fsck.sh"), (@(
+        'set -e',
+        'cp /artifacts/test.disk /tmp/fsck.disk',
+        'dumpe2fs -h /tmp/fsck.disk 2>/dev/null | grep -E "^(Filesystem features|Journal (features|sequence|start)):"',
+        'e2fsck -E journal_only -y /tmp/fsck.disk',
+        'debugfs -w -R "set_inode_field /metadata-fixture/malformed mode 0100644" /tmp/fsck.disk 2>/dev/null || true',
+        'e2fsck -fn /tmp/fsck.disk'
+    ) -join "`n") + "`n")
+    docker run --rm -v "${output}:/artifacts" alos-build sh /artifacts/fsck.sh `
+        *> (Join-Path $output "fsck.log")
+    $fsckExitCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $previousErrorActionPreference
+}
+if ($fsckExitCode -ne 0) { throw "e2fsck : volume ext4 incoherent : $outputsck.log" }
+if ($JournalReplayTest -and (Get-Content (Join-Path $output "fsck.log") -Raw) -match "Journal start:\s+0\s") {
+    throw "Test de rejeu : aucun journal a rejouer : $outputsck.log"
+}
+Write-Host "ALOS ext4 e2fsck PASS : $outputsck.log"
 if ($Fleet) {
     # msync-test laisse un detenteur orphelin garder ces pages mmap sales
     # jusqu'a l'arret de QEMU : relues ici sur l'image, hors de tout cache,

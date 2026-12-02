@@ -44,7 +44,7 @@ The opt-in `-MojoBindings` bootstrap now also generates, builds and executes a t
 - [x] Anonymous mmap and private file mappings
 - [x] mmap protections, munmap and private MADV_DONTNEED
 - [x] Shared memory objects and shared anonymous mappings
-- [x] Shared mappings of ordinary Ext2 files (per-inode page cache, msync/munmap/exit writeback)
+- [x] Shared mappings of ordinary Ext4 files (per-inode page cache, msync/munmap/exit writeback)
 - [ ] Swap support
 
 ### Process & Scheduling
@@ -73,8 +73,9 @@ The opt-in `-MojoBindings` bootstrap now also generates, builds and executes a t
 - [x] PCI Enumeration
 - [x] ATA/IDE driver (bus-master DMA with PIO fallback)
 - [x] VFS Layer
-- [x] Ext2 Read Support
-- [x] Ext2 Write Support
+- [x] Ext4 root filesystem (extents, 64bit, flex_bg, metadata_csum, htree, xattrs)
+- [x] Ordered-mode JBD2 journal with replay, orphan list, periodic commit
+- [x] Ext2/Ext3 volumes, symlink following, hard links, atomic rename
 - [x] File/Directory Creation (vfs_create, vfs_mkdir)
 - [ ] AHCI/SATA driver (DMA support)
 - [ ] NVMe driver
@@ -228,7 +229,8 @@ src/
 │   └── net/           # PCnet, VirtIO-net and Intel E1000E drivers
 ├── fs/                # Filesystems
 │   ├── vfs.c/h        # Virtual File System layer
-│   └── ext2.c/h       # Ext2 filesystem driver
+│   ├── ext2.c/h       # Ext2/3/4 driver (VFS glue, mount, operations)
+│   └── ext4_*.c       # Metadata, extents, directories, JBD2 journal, CRC
 ├── net/               # Network stack
 │   ├── core/          # Network infrastructure
 │   ├── l2/            # Layer 2 (Ethernet, ARP)
@@ -270,7 +272,7 @@ entry launches Chromium `content_shell` directly. See [desktop architecture](doc
 │       VFS / VM / IPC / SHM / Display / Network APIs       │
 │  (open, read, readdir)   │    (send, recv, socket)      │
 ├──────────────────────────┼──────────────────────────────┤
-│   Ext2   │  (Future FS)  │  TCP/UDP  │ ICMP │ DHCP/DNS  │
+│   Ext4   │  (Future FS)  │  TCP/UDP  │ ICMP │ DHCP/DNS  │
 ├──────────────────────────┼──────────────────────────────┤
 │      ATA Driver          │     IPv4  │  ARP  │ Ethernet │
 ├──────────────────────────┼──────────────────────────────┤
@@ -290,7 +292,7 @@ entry launches Chromium `content_shell` directly. See [desktop architecture](doc
 - Compiler: `x86_64-elf-gcc` / `x86_64-elf-ld` when available (the Makefile can fall back to the native GCC toolchain)
 - Assembler: `nasm`
 - ISO tooling: `xorriso`
-- Disk utilities: `e2fsprogs` / `mkfs.ext2`
+- Disk utilities: `e2fsprogs` (`mkfs.ext4`, `debugfs`, `e2fsck`)
 - Emulator: `qemu-system-x86_64` and/or VirtualBox
 - Bootloader: Limine v10.x (downloaded/built automatically by the Makefile)
 - Runtime/C++ builds: Clang and related tools supplied by the runtime Docker image
@@ -324,7 +326,7 @@ make clean
 make clean && make
 ```
 
-### Creating the Ext2 Disk Image
+### Creating the Ext4 Disk Image
 
 The disk image is generated from `disk_structure/` plus the built userland binaries:
 
@@ -332,7 +334,8 @@ The disk image is generated from `disk_structure/` plus the built userland binar
 make disk.img
 ```
 
-The current Makefile creates a 512 MiB Ext2 image and stages user applications
+The current Makefile creates a 512 MiB Ext4 image (`mkfs.ext4` defaults, see
+`docs/ext4.md`) and stages user applications
 under `/bin`. To include Chromium, provide its `out/alos-blink` directory in a
 build-environment path:
 
@@ -365,7 +368,7 @@ On Windows, `run-debug.ps1` builds and runs the OS in a second PowerShell window
 
 ## Regression testing
 
-Build the runtime image as above. The runner also uses an image named `alos-build` for Ext2 disk creation; the runtime image provides the required utilities and can be tagged for this role:
+Build the runtime image as above. The runner also uses an image named `alos-build` for Ext4 disk creation and `e2fsck` checks; the runtime image provides the required utilities and can be tagged for this role:
 
 ```powershell
 docker tag alos-runtime alos-build
@@ -374,7 +377,7 @@ docker tag alos-runtime alos-build
 .\ports\chromium\scripts\test-vm.ps1 -Runtime -SkipBuild -Cpu max
 ```
 
-The runner builds kernel/userland, refreshes staging, creates a separate temporary Ext2 disk and executes native tests in headless QEMU with virtio-net. It defaults to one CPU; `-Smp 4` exercises four. It preserves the working `disk.img` but rebuilds `fs_root`, so use a separate checkout if staging must be preserved. `-SkipBuild` requires existing binaries and ISO to match the sources.
+The runner builds kernel/userland, refreshes staging, creates a separate temporary Ext4 disk, executes native tests in headless QEMU with virtio-net and finally checks the disk with `e2fsck` after replaying its journal. It defaults to one CPU; `-Smp 4` exercises four. It preserves the working `disk.img` but rebuilds `fs_root`, so use a separate checkout if staging must be preserved. `-SkipBuild` requires existing binaries and ISO to match the sources.
 
 For experimental Chromium, `-ContentShellPath ... -MeasureBoot` records host-side startup and first-paint timings; see [measurement details](docs/chromium-port.md).
 
@@ -387,7 +390,7 @@ For GUI changes, exercise the official desktop interactively: launch GUI Demo fr
 ## QEMU Configuration
 
 ### Storage
-- Ext2 disk image: `disk.img`
+- Ext4 disk image: `disk.img`
 - Current storage driver: ATA/IDE PIO
 - Planned next-generation storage: AHCI/SATA DMA, then NVMe
 

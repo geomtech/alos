@@ -25,6 +25,8 @@ typedef struct block_cache_entry {
     uint32_t block_num;
     bool valid;
     bool dirty;
+    bool pinned; /* Metadonnee de la transaction JBD2 courante : jamais ecrite
+                  * a sa place definitive avant le commit du journal. */
     uint8_t *data; /* Page de 4 KiB allouée via pmm_alloc_block() (adresse HHDM) */
     struct block_cache_entry *hash_next;
     struct block_cache_entry *lru_prev;
@@ -197,6 +199,7 @@ static void bcache_free_push(block_cache_entry_t *entry)
     entry->block_num = 0;
     entry->valid = false;
     entry->dirty = false;
+    entry->pinned = false;
     entry->hash_next = NULL;
     entry->lru_prev = NULL;
     entry->lru_next = g_free_list;
@@ -231,6 +234,7 @@ static int bcache_acquire_slot(block_cache_entry_t **out)
             entry->block_num = 0;
             entry->valid = false;
             entry->dirty = false;
+            entry->pinned = false;
             entry->data = (uint8_t *)page;
             entry->hash_next = NULL;
             entry->lru_prev = NULL;
@@ -240,10 +244,14 @@ static int bcache_acquire_slot(block_cache_entry_t **out)
         }
     }
 
-    /* 3. Évincer le bloc le moins récemment utilisé (queue de la liste LRU). */
+    /* 3. Évincer le bloc le moins récemment utilisé (queue de la liste LRU),
+     *    en sautant les métadonnées épinglées par la transaction courante. */
     block_cache_entry_t *victim = g_lru_tail;
+    while (victim != NULL && victim->pinned) {
+        victim = victim->lru_prev;
+    }
     if (victim == NULL) {
-        return 0;
+        return g_lru_tail != NULL ? -ENOMEM : 0;
     }
 
     if (victim->valid && victim->dirty) {
@@ -266,6 +274,7 @@ static int bcache_acquire_slot(block_cache_entry_t **out)
     victim->block_num = 0;
     victim->valid = false;
     victim->dirty = false;
+    victim->pinned = false;
     *out = victim;
     return 0;
 }
@@ -319,7 +328,8 @@ int block_cache_read(ext2_fs_t *fs, uint32_t block_num, void *buffer)
     return 0;
 }
 
-int block_cache_write(ext2_fs_t *fs, uint32_t block_num, const void *buffer)
+static int bcache_write(ext2_fs_t *fs, uint32_t block_num, const void *buffer,
+                        bool pin)
 {
     if (!bcache_valid_fs(fs) || buffer == NULL) {
         return -EINVAL;
@@ -334,6 +344,9 @@ int block_cache_write(ext2_fs_t *fs, uint32_t block_num, const void *buffer)
             entry->dirty = true;
             g_dirty_count++;
         }
+        if (pin) {
+            entry->pinned = true;
+        }
         bcache_lru_promote(entry);
         bcache_unlock(locked);
         return 0;
@@ -347,6 +360,11 @@ int block_cache_write(ext2_fs_t *fs, uint32_t block_num, const void *buffer)
     }
 
     if (slot == NULL) {
+        /* Une métadonnée journalisée ne peut pas contourner le journal. */
+        if (pin) {
+            bcache_unlock(locked);
+            return -ENOMEM;
+        }
         /* Fallback direct en écriture si aucune page PMM n'est disponible. */
         err = bcache_ata_write_block(fs, block_num, buffer);
         bcache_unlock(locked);
@@ -358,12 +376,70 @@ int block_cache_write(ext2_fs_t *fs, uint32_t block_num, const void *buffer)
     slot->block_num = block_num;
     slot->valid = true;
     slot->dirty = true;
+    slot->pinned = pin;
     g_dirty_count++;
     bcache_hash_insert(slot);
     bcache_lru_push_front(slot);
 
     bcache_unlock(locked);
     return 0;
+}
+
+int block_cache_write(ext2_fs_t *fs, uint32_t block_num, const void *buffer)
+{
+    return bcache_write(fs, block_num, buffer, false);
+}
+
+int block_cache_write_pinned(ext2_fs_t *fs, uint32_t block_num,
+                             const void *buffer)
+{
+    return bcache_write(fs, block_num, buffer, true);
+}
+
+int block_cache_write_through(ext2_fs_t *fs, uint32_t block_num,
+                              const void *buffer)
+{
+    if (!bcache_valid_fs(fs) || buffer == NULL) {
+        return -EINVAL;
+    }
+    bool locked = bcache_lock();
+    block_cache_entry_t *entry = bcache_lookup(fs, block_num);
+    if (entry != NULL) {
+        memcpy(entry->data, buffer, fs->block_size);
+        if (entry->dirty && !entry->pinned) {
+            entry->dirty = false;
+            if (g_dirty_count > 0) {
+                g_dirty_count--;
+            }
+        }
+    }
+    int err = bcache_ata_write_block(fs, block_num, buffer);
+    bcache_unlock(locked);
+    return err;
+}
+
+void block_cache_unpin_all(ext2_fs_t *fs)
+{
+    bool locked = bcache_lock();
+    for (uint32_t i = 0; i < g_allocated_count; i++) {
+        if (g_entries[i].fs == fs) {
+            g_entries[i].pinned = false;
+        }
+    }
+    bcache_unlock(locked);
+}
+
+uint32_t block_cache_pinned_count(ext2_fs_t *fs)
+{
+    uint32_t count = 0;
+    bool locked = bcache_lock();
+    for (uint32_t i = 0; i < g_allocated_count; i++) {
+        if (g_entries[i].valid && g_entries[i].fs == fs && g_entries[i].pinned) {
+            count++;
+        }
+    }
+    bcache_unlock(locked);
+    return count;
 }
 
 int block_cache_read_contiguous(ext2_fs_t *fs, uint32_t start_block,
@@ -460,7 +536,7 @@ int block_cache_flush_all(ext2_fs_t *fs)
     int result = 0;
     /* Écrire du plus ancien (LRU) au plus récent (MRU). */
     for (block_cache_entry_t *e = g_lru_tail; e != NULL; e = e->lru_prev) {
-        if (!e->valid || !e->dirty || e->fs != fs) {
+        if (!e->valid || !e->dirty || e->fs != fs || e->pinned) {
             continue;
         }
         if (bcache_ata_write_block(fs, e->block_num, e->data) != 0) {
@@ -496,7 +572,7 @@ int block_cache_invalidate_range(ext2_fs_t *fs, uint32_t start_block,
 
     for (uint32_t i = 0; i < count; i++) {
         block_cache_entry_t *entry = bcache_lookup(fs, start_block + i);
-        if (entry == NULL) {
+        if (entry == NULL || entry->pinned) {
             continue;
         }
         if (entry->dirty) {
@@ -530,6 +606,7 @@ void block_cache_invalidate_fs(ext2_fs_t *fs)
     while (e != NULL) {
         block_cache_entry_t *prev = e->lru_prev;
         if (e->valid && e->fs == fs) {
+            e->pinned = false;
             if (e->dirty) {
                 if (bcache_ata_write_block(fs, e->block_num, e->data) != 0) {
                     KLOG_ERROR("BCACHE", "Failed to flush dirty block on unmount");

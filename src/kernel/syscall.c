@@ -2144,6 +2144,10 @@ static void syscall_dispatch_one(syscall_regs_t *regs) {
   case SYS_SCHED_CPU:
     result = sys_sched_cpu(regs->rdi, regs->rsi);
     break;
+  case SYS_FALLOCATE:
+    result = posix_fallocate_call((int)regs->rdi, (int)regs->rsi, (int64_t)regs->rdx,
+                                  (int64_t)regs->r10);
+    break;
   case SYS_ISATTY: {
     open_file_description_t *description = current_fd_get((int)regs->rdi);
     result = !description ? -EBADF :

@@ -454,8 +454,7 @@ static int64_t file_transfer_user(open_file_description_t *description,
     if (!description) return -EBADF;
     if (description->type != FILE_TYPE_FILE) return -ESPIPE;
     if (offset < 0) return -EINVAL;
-    if (offset > UINT32_MAX) return -EOVERFLOW;
-    if (write && count > UINT32_MAX - (uint64_t)offset) return -EOVERFLOW;
+    if (write && count > VFS_MAX_FILE_SIZE - (uint64_t)offset) return -EFBIG;
   }
   int error = file_access_error(description, write);
   if (error) return error;
@@ -469,19 +468,18 @@ static int64_t file_transfer_user(open_file_description_t *description,
     return -EIO;
   }
   vfs_node_t *node = description->vfs_node;
-  uint32_t position = positional ? (uint32_t)offset : description->position;
+  uint64_t position = positional ? (uint64_t)offset : description->position;
   if (!positional && write &&
       (__atomic_load_n(&description->flags, __ATOMIC_RELAXED) & O_APPEND)) {
     struct stat metadata;
     error = vfs_stat_node(node, &metadata);
-    if (!error && (metadata.st_size < 0 || metadata.st_size > UINT32_MAX))
-      error = -EOVERFLOW;
+    if (!error && metadata.st_size < 0) error = -EOVERFLOW;
     if (error) {
       mutex_unlock(&file_io_lock);
       kfree(bounce);
       return error;
     }
-    position = (uint32_t)metadata.st_size;
+    position = (uint64_t)metadata.st_size;
   }
   uint64_t transferred = 0;
   page_cache_t *cache = page_cache_lookup(node);
@@ -489,8 +487,8 @@ static int64_t file_transfer_user(open_file_description_t *description,
   while (transferred < count) {
     uint32_t length = (uint32_t)(count - transferred);
     if (length > 4096) length = 4096;
-    if (write && length > UINT32_MAX - position) {
-      length = UINT32_MAX - position;
+    if (write && length > VFS_MAX_FILE_SIZE - position) {
+      length = (uint32_t)(VFS_MAX_FILE_SIZE - position);
       if (length == 0) { error = -EFBIG; break; }
     }
     uint8_t *user = (uint8_t *)buffer + transferred;
@@ -522,7 +520,7 @@ static int64_t file_transfer_user(open_file_description_t *description,
       error = -EFAULT;
       break;
     }
-    position += (uint32_t)result;
+    position += (uint64_t)result;
     transferred += (uint32_t)result;
     if ((uint32_t)result < length) break;
   }
@@ -580,17 +578,37 @@ int file_description_resize(open_file_description_t *description, int64_t length
   int error = file_access_error(description, true);
   if (error) return error;
   if (length < 0) return -EINVAL;
-  if (length > UINT32_MAX) return -EOVERFLOW;
   vfs_node_t *node = description->vfs_node;
   if (!node->resize) return -ENOTSUP;
   if (mutex_lock(&file_io_lock)) return -EIO;
-  error = node->resize(node, (uint32_t)length);
+  error = node->resize(node, (uint64_t)length);
   page_cache_t *cache = error ? NULL : page_cache_lookup(node);
-  page_cache_truncate(cache, (uint32_t)length);
+  page_cache_truncate(cache, (uint64_t)length);
   if (!error && (description->flags & O_SYNC))
     error = node->sync ? node->sync(node) : -ENOTSUP;
   mutex_unlock(&file_io_lock);
   page_cache_release(cache);
+  return error;
+}
+
+int file_description_allocate(open_file_description_t *description, int mode,
+                              int64_t offset, int64_t length) {
+  if (!description) return -EBADF;
+  if (description->type != FILE_TYPE_FILE) return -ESPIPE;
+  int error = file_access_error(description, true);
+  if (error) return error;
+  if (offset < 0 || length <= 0) return -EINVAL;
+  if ((uint64_t)length > VFS_MAX_FILE_SIZE - (uint64_t)offset) return -EFBIG;
+  if (mode & ~FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
+  vfs_node_t *node = description->vfs_node;
+  if (node->type == VFS_DIRECTORY) return -EISDIR;
+  if (node->type != VFS_FILE) return -ENODEV;
+  if (!node->allocate) return -EOPNOTSUPP;
+  if (mutex_lock(&file_io_lock)) return -EIO;
+  error = node->allocate(node, mode, (uint64_t)offset, (uint64_t)length);
+  if (!error && (description->flags & O_SYNC))
+    error = node->sync ? node->sync(node) : -ENOTSUP;
+  mutex_unlock(&file_io_lock);
   return error;
 }
 
@@ -608,8 +626,7 @@ int64_t file_description_seek(open_file_description_t *description,
   else if (whence == SEEK_END) {
     struct stat metadata;
     int error = vfs_stat_node(node, &metadata);
-    if (!error && (metadata.st_size < 0 || metadata.st_size > UINT32_MAX))
-      error = -EOVERFLOW;
+    if (!error && metadata.st_size < 0) error = -EOVERFLOW;
     if (error) {
       mutex_unlock(&file_io_lock);
       return error;
@@ -622,10 +639,10 @@ int64_t file_description_seek(open_file_description_t *description,
   }
   int64_t result;
   if (offset < -base) result = -EINVAL;
-  else if (offset > (int64_t)UINT32_MAX - base) result = -EOVERFLOW;
+  else if (offset > (int64_t)VFS_MAX_FILE_SIZE - base) result = -EOVERFLOW;
   else {
     result = base + offset;
-    description->position = (uint32_t)result;
+    description->position = (uint64_t)result;
   }
   mutex_unlock(&file_io_lock);
   return result;
@@ -658,7 +675,7 @@ int file_description_readdir_user(open_file_description_t *description,
     result = -EOVERFLOW;
   } else {
     vfs_dirent_t entry;
-    result = vfs_readdir_checked(node, description->position, &entry);
+    result = vfs_readdir_checked(node, (uint32_t)description->position, &entry);
     if (result == 1) {
       alos_dir_record_t record = {0};
       record.inode = entry.inode;

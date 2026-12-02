@@ -47,8 +47,12 @@ int main(void) {
     CHECK(fstat(fd, &metadata) == 0 && metadata.st_size == 6);
     CHECK(fcntl(fd, F_SETFL, 0) == 0);
     CHECK(pread(fd, bytes, 1, -1) == -1 && errno == EINVAL);
-    CHECK(pread(fd, bytes, 1, (off_t)UINT32_MAX + 1) == -1 && errno == EOVERFLOW);
-    CHECK(pwrite(fd, "xx", 2, UINT32_MAX) == -1 && errno == EOVERFLOW);
+    /* Offsets 64 bits : au-dela de 4 Gio, lecture en fin de fichier et
+     * ecriture creuse, sans deplacer l'offset partage. */
+    CHECK(pread(fd, bytes, 1, (off_t)UINT32_MAX + 1) == 0);
+    CHECK(pwrite(fd, "xx", 2, UINT32_MAX) == 2);
+    CHECK(fstat(fd, &metadata) == 0 && metadata.st_size == (off_t)UINT32_MAX + 2);
+    CHECK(pread(fd, bytes, 2, UINT32_MAX) == 2 && !memcmp(bytes, "xx", 2));
     CHECK(lseek(fd, 0, SEEK_CUR) == 2);
     CHECK(ftruncate64(fd, 4099) == 0);
     memset(bytes, 1, sizeof(bytes));
@@ -76,7 +80,8 @@ int main(void) {
           metadata.st_blocks < allocated_before);
     CHECK(pread(fd, bytes, sizeof(bytes), 0) == 3 && !memcmp(bytes, "Zbc", 3));
     CHECK(ftruncate(fd, -1) == -1 && errno == EINVAL);
-    CHECK(ftruncate64(fd, (int64_t)UINT32_MAX + 1) == -1 && errno == EOVERFLOW);
+    CHECK(ftruncate64(fd, (int64_t)UINT32_MAX + 1) == 0);
+    CHECK(fstat(fd, &metadata) == 0 && metadata.st_size == (off_t)UINT32_MAX + 1);
     CHECK(ftruncate(fd, 0) == 0);
     CHECK(fstat(fd, &metadata) == 0 && metadata.st_size == 0 && metadata.st_blocks == 0);
     CHECK(lseek(fd, 37, SEEK_SET) == 37);

@@ -8,4 +8,5 @@ int64_t posix_mkdir(const char* path, uint32_t mode);
 int64_t posix_pread(int fd, void* buffer, uint64_t count, int64_t offset);
 int64_t posix_pwrite(int fd, const void* buffer, uint64_t count, int64_t offset);
 int64_t posix_ftruncate(int fd, int64_t length);
+int64_t posix_fallocate_call(int fd, int mode, int64_t offset, int64_t length);
 #endif

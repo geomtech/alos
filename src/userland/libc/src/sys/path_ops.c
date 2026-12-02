@@ -83,7 +83,18 @@ int fchmodat(int dirfd, const char* path, mode_t mode, int flags) {
 }
 
 int link(const char* old_path, const char* new_path) {
-  (void)old_path; (void)new_path;
-  errno = ENOTSUP;
-  return -1;
+  return (int)checked(syscall6(SYS_NATIVE_PATH, ALOS_PATH_LINK, AT_FDCWD,
+                               (long)old_path, 0, (long)new_path, 0));
+}
+
+int linkat(int old_dirfd, const char* old_path, int new_dirfd, const char* new_path,
+           int flags) {
+  if (flags & ~AT_SYMLINK_FOLLOW) { errno = EINVAL; return -1; }
+  if (flags & AT_SYMLINK_FOLLOW) { errno = ENOTSUP; return -1; }
+  /* L'appel natif n'a qu'un ancrage pour les chemins relatifs. */
+  int old_relative = old_path[0] != '/', new_relative = new_path[0] != '/';
+  if (old_relative && new_relative && old_dirfd != new_dirfd) { errno = ENOTSUP; return -1; }
+  int dirfd = old_relative ? old_dirfd : new_relative ? new_dirfd : AT_FDCWD;
+  return (int)checked(syscall6(SYS_NATIVE_PATH, ALOS_PATH_LINK, dirfd,
+                               (long)old_path, 0, (long)new_path, 0));
 }
