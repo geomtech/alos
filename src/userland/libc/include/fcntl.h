@@ -26,6 +26,10 @@ int fcntl(int fd, int command, ...);
  * mais ignoré (pas de permissions implémentées).
  */
 int creat(const char *pathname, int mode);
+/* Reservation d'espace (extents "unwritten" sur ext4). */
+int fallocate(int fd, int mode, off_t offset, off_t length);
+/* Retourne 0 ou le code d'erreur, sans modifier errno (POSIX). */
+int posix_fallocate(int fd, off_t offset, off_t length);
 
 #ifdef __cplusplus
 }

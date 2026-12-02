@@ -163,7 +163,7 @@ int page_cache_fault(page_cache_t *cache, uint64_t index, uint64_t *physical) {
     memset(page, 0, PAGE_SIZE);
     /* Une lecture courte est une erreur, comme pour les mappings prives : la
      * page ne doit pas etre publiee avec des zeros a la place des donnees. */
-    if (vfs_read(node, (uint32_t)offset, (uint32_t)bytes, page) != (int)bytes) {
+    if (vfs_read(node, offset, (uint32_t)bytes, page) != (int)bytes) {
       pmm_free_block(page);
       return -EIO;
     }
@@ -206,7 +206,7 @@ int page_cache_writeback(page_cache_t *cache, uint64_t first, uint64_t count,
     if (offset >= size) continue;
     uint64_t bytes = size - offset;
     if (bytes > PAGE_SIZE) bytes = PAGE_SIZE;
-    int written = vfs_write(node, (uint32_t)offset, (uint32_t)bytes,
+    int written = vfs_write(node, offset, (uint32_t)bytes,
                             cache->pages[i]);
     if (written != (int)bytes) {
       cache->dirty[i] = 1;
@@ -228,9 +228,9 @@ page_cache_t *page_cache_lookup(vfs_node_t *node) {
   return cache;
 }
 
-static void copy_pages(page_cache_t *cache, uint32_t offset, uint32_t length,
+static void copy_pages(page_cache_t *cache, uint64_t offset, uint32_t length,
                        uint8_t *buffer, bool into_cache) {
-  uint64_t end = (uint64_t)offset + length;
+  uint64_t end = offset + length;
   for (uint64_t cursor = offset; cursor < end;) {
     uint64_t index = cursor / PAGE_SIZE;
     uint64_t within = cursor % PAGE_SIZE;
@@ -246,18 +246,18 @@ static void copy_pages(page_cache_t *cache, uint32_t offset, uint32_t length,
   }
 }
 
-void page_cache_copy_out(page_cache_t *cache, uint32_t offset, uint32_t length,
+void page_cache_copy_out(page_cache_t *cache, uint64_t offset, uint32_t length,
                          uint8_t *buffer) {
   if (cache && buffer) copy_pages(cache, offset, length, buffer, false);
 }
 
-void page_cache_copy_in(page_cache_t *cache, uint32_t offset, uint32_t length,
+void page_cache_copy_in(page_cache_t *cache, uint64_t offset, uint32_t length,
                         const uint8_t *buffer) {
   if (cache && buffer)
     copy_pages(cache, offset, length, (uint8_t *)buffer, true);
 }
 
-void page_cache_truncate(page_cache_t *cache, uint32_t length) {
+void page_cache_truncate(page_cache_t *cache, uint64_t length) {
   if (!cache) return;
   for (uint32_t i = 0; i < cache->capacity; ++i) {
     if (!cache->pages[i]) continue;

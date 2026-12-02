@@ -45,6 +45,15 @@ int64_t posix_ftruncate(int fd, int64_t length) {
     return result;
 }
 
+int64_t posix_fallocate_call(int fd, int mode, int64_t offset, int64_t length) {
+    process_t* process = process_current();
+    if (!process) return -ESRCH;
+    open_file_description_t* d = file_table_acquire(process->fd_table, fd);
+    int64_t result = file_description_allocate(d, mode, offset, length);
+    file_description_release(d);
+    return result;
+}
+
 int64_t posix_pipe2(int* output, int flags) {
     if (!user_range_valid(output, 2 * sizeof(int), true)) return -EFAULT;
     process_t* process = process_current();

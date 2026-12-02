@@ -202,8 +202,11 @@ int main(void) {
         (discard.msg_flags & MSG_CTRUNC));
   CHECK(close(file) == 0 && unlink(path) == 0);
 
-  for (int i = 0; i < 32; ++i) CHECK(write(pair[0], "q", 1) == 1);
-  CHECK(write(pair[0], "q", 1) == -1 && errno == EAGAIN);
+  /* Contre-pression : la file noyau (IPC_QUEUE_DEPTH) se remplit puis
+   * l'ecriture non bloquante echoue en EAGAIN. */
+  int depth = 0;
+  while (depth < 4096 && write(pair[0], "q", 1) == 1) ++depth;
+  CHECK(depth >= 32 && depth < 4096 && errno == EAGAIN);
   struct pollfd writable = {pair[0], POLLOUT, 0};
   CHECK(poll(&writable, 1, 0) == 0);
   CHECK(fcntl(pair[0], F_SETFL, 0) == 0);
@@ -212,7 +215,7 @@ int main(void) {
   CHECK(read(pair[1], &byte, 1) == 1 && byte == 'q');
   void *error;
   CHECK(pthread_join(worker, &error) == 0 && !error);
-  for (int i = 0; i < 32; ++i) CHECK(read(pair[1], &byte, 1) == 1);
+  for (int i = 0; i < depth; ++i) CHECK(read(pair[1], &byte, 1) == 1);
   CHECK(byte == 'Z');
 
   int pipefd[2];

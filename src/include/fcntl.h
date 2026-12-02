@@ -15,12 +15,16 @@
 /* Aucun terminal de controle ne peut etre acquis dans l'ABI ALOS. */
 #define O_NOCTTY 0
 #define O_SYNC     0x2000
+/* Modes de fallocate (valeurs Linux). */
+#define FALLOC_FL_KEEP_SIZE  0x01
+#define FALLOC_FL_PUNCH_HOLE 0x02
 #define O_CLOEXEC  0x4000
 #define O_DIRECTORY 0x8000
 #define O_NOFOLLOW 0x10000
 #define AT_FDCWD (-100)
 #define AT_SYMLINK_NOFOLLOW 1
 #define AT_REMOVEDIR 2
+#define AT_SYMLINK_FOLLOW 4
 
 /* Creation exclusive, troncature et synchronisation sont implementees sur Ext2. */
 

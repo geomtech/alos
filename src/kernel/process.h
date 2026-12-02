@@ -189,6 +189,7 @@ uint32_t getpid(void);
  * Affiche la liste des processus (debug).
  */
 void process_list_debug(void);
+void process_rename_cwds(const char *old_path, const char *new_path);
 
 /**
  * Yield - Cède volontairement le CPU au prochain processus.

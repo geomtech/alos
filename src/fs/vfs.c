@@ -309,7 +309,7 @@ int vfs_close(vfs_node_t* node)
     return 0;
 }
 
-int vfs_read(vfs_node_t* node, uint32_t offset, uint32_t size, uint8_t* buffer)
+int vfs_read(vfs_node_t* node, uint64_t offset, uint32_t size, uint8_t* buffer)
 {
     if (node == NULL || buffer == NULL) return -1;
     if (node->read == NULL) return -1;
@@ -317,7 +317,7 @@ int vfs_read(vfs_node_t* node, uint32_t offset, uint32_t size, uint8_t* buffer)
     return node->read(node, offset, size, buffer);
 }
 
-int vfs_write(vfs_node_t* node, uint32_t offset, uint32_t size, const uint8_t* buffer)
+int vfs_write(vfs_node_t* node, uint64_t offset, uint32_t size, const uint8_t* buffer)
 {
     if (node == NULL || buffer == NULL) return -1;
     if (node->write == NULL) return -1;
@@ -361,6 +361,8 @@ int vfs_stat_node(vfs_node_t* node, struct stat* metadata)
     return -ENODEV;
 }
 
+#define VFS_MAX_SYMLINKS 40
+
 static int vfs_lookup_at_checked(vfs_node_t* start, const char* path, int flags,
                                    vfs_node_t** output)
 {
@@ -368,12 +370,18 @@ static int vfs_lookup_at_checked(vfs_node_t* start, const char* path, int flags,
     if (!path[0]) return -ENOENT;
     if (!vfs_root) return -ENODEV;
     if (path[0] != '/' && !start) return -EINVAL;
+    size_t path_length = strlen(path);
+    if (path_length >= VFS_MAX_PATH) return -ENAMETOOLONG;
+    /* Tampon de travail : chemin restant, reecrit a chaque lien suivi. */
+    char* work = kmalloc(2 * VFS_MAX_PATH);
+    if (!work) return -ENOMEM;
+    char* target = work + VFS_MAX_PATH;
+    for (size_t i = 0; i <= path_length; i++) work[i] = path[i];
     vfs_node_t* current = path[0] == '/' ? vfs_root : start;
-    int owned = 0, result = 0;
-    const char* cursor = path + (path[0] == '/');
+    int owned = 0, result = 0, links = 0;
+    const char* cursor = work + (work[0] == '/');
     while (*cursor) {
         if (*cursor == '/') { cursor++; continue; }
-        if (current->type == VFS_SYMLINK) { result = -ENOTSUP; break; }
         if (current->type != VFS_DIRECTORY) { result = -ENOTDIR; break; }
         char name[VFS_MAX_NAME + 1];
         size_t length = 0;
@@ -387,19 +395,43 @@ static int vfs_lookup_at_checked(vfs_node_t* start, const char* path, int flags,
         vfs_node_t* next = NULL;
         result = current->lookup_checked(current, name, &next);
         if (result) break;
+        /* Suivre un lien au milieu du chemin, avec une barre finale, ou en
+         * fin de chemin sauf NOFOLLOW (lstat, O_NOFOLLOW, readlink...). */
+        if (next->type == VFS_SYMLINK && (*cursor || !(flags & ALOS_STAT_NOFOLLOW))) {
+            if (++links > VFS_MAX_SYMLINKS) { next->dispose(next); result = -ELOOP; break; }
+            int size = next->readlink ? next->readlink(next, target, VFS_MAX_PATH - 1) : -ENOTSUP;
+            next->dispose(next);
+            if (size < 0) { result = size; break; }
+            if (!size) { result = -ENOENT; break; }
+            size_t rest = strlen(cursor);
+            if ((size_t)size + rest >= VFS_MAX_PATH) { result = -ENAMETOOLONG; break; }
+            /* Nouveau chemin : cible [+ reste, qui commence par '/'].
+             * cursor pointe dans work : deplacer le reste d'abord. */
+            char* destination = work + size;
+            if (destination > cursor) {
+                for (size_t i = rest + 1; i-- > 0;) destination[i] = cursor[i];
+            } else {
+                for (size_t i = 0; i <= rest; i++) destination[i] = cursor[i];
+            }
+            for (int i = 0; i < size; i++) work[i] = target[i];
+            if (work[0] == '/') {
+                if (owned) current->dispose(current);
+                current = vfs_root;
+                owned = 0;
+            }
+            cursor = work;
+            continue;
+        }
         if (owned) current->dispose(current);
         current = next;
         owned = 1;
-        if (*cursor == '/' && current->type != VFS_DIRECTORY) {
-            result = current->type == VFS_SYMLINK ? -ENOTSUP : -ENOTDIR;
-            break;
-        }
+        /* "fichier/" : une barre finale exige un repertoire. */
+        if (*cursor == '/' && current->type != VFS_DIRECTORY) { result = -ENOTDIR; break; }
     }
-    if (!result && current->type == VFS_SYMLINK &&
-        !(flags & ALOS_STAT_NOFOLLOW)) result = -ENOTSUP;
     if (result) {
         if (owned) current->dispose(current);
     } else *output = current;
+    kfree(work);
     return result;
 }
 
@@ -605,6 +637,49 @@ int vfs_rename_at(vfs_node_t* anchor, const char* from, const char* to)
         parent_done(anchor, &old);
     }
     mutex_unlock(&creation_lock);
+    return error;
+}
+
+int vfs_link_at(vfs_node_t* anchor, const char* from, const char* to)
+{
+    if (mutex_lock(&creation_lock)) return -EIO;
+    vfs_node_t* source = NULL;
+    int error = vfs_lookup_at_checked(anchor, from, ALOS_STAT_NOFOLLOW, &source);
+    if (!error) {
+        path_parent_t destination = {0};
+        error = parent_at(anchor, to, &destination);
+        if (!error) {
+            if (destination.trailing_slash) error = -ENOENT;
+            else if (source->type == VFS_DIRECTORY) error = -EPERM;
+            else if (source->mount != destination.node->mount) error = -EXDEV;
+            else {
+                vfs_node_t* existing = NULL;
+                error = destination.node->lookup_checked
+                    ? destination.node->lookup_checked(destination.node, destination.name,
+                                                       &existing) : -ENOTSUP;
+                if (!error) { existing->dispose(existing); error = -EEXIST; }
+                else if (error == -ENOENT)
+                    error = destination.node->link
+                        ? destination.node->link(destination.node, destination.name, source)
+                        : -ENOTSUP;
+            }
+            parent_done(anchor, &destination);
+        }
+        dispose_at_result(source, anchor);
+    }
+    mutex_unlock(&creation_lock);
+    return error;
+}
+
+int vfs_xattr_at(vfs_node_t* anchor, const char* path, int nofollow, int op,
+                 const char* name, void* buffer, uint32_t size, int flags)
+{
+    vfs_node_t* node = anchor;
+    int error = 0;
+    if (path) error = vfs_lookup_at_checked(anchor, path, nofollow ? ALOS_STAT_NOFOLLOW : 0, &node);
+    if (error) return error;
+    error = node->xattr ? node->xattr(node, op, name, buffer, size, flags) : -ENOTSUP;
+    if (path) dispose_at_result(node, anchor);
     return error;
 }
 

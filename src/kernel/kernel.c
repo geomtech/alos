@@ -319,7 +319,7 @@ void kmain(void) {
     }
 
     /* ============================================ */
-    /* Virtual File System + Ext2                   */
+    /* Virtual File System + Ext4                   */
     /* ============================================ */
     if (disk_ready) {
       /* Initialiser le VFS */
@@ -329,7 +329,7 @@ void kmain(void) {
       ext2_init();
 
       /* Monter le disque en tant que racine */
-      if (vfs_mount("/", "ext2", NULL) == 0) {
+      if (vfs_mount("/", "ext4", NULL) == 0) {
         /* Initialiser le système de logs fichier */
         /* Crée /system/logs/kernel.log et vide le buffer précoce */
         klog_init();
@@ -507,6 +507,7 @@ void kmain(void) {
   KLOG_INFO("KERNEL", "Preemption enabled");
   smp_start_scheduling();
   kprof_init();
+  ext2_start_commit_thread();
 
   /* ============================================ */
   /* Shell : essayer /bin/sh (userland) en priorité */

@@ -88,7 +88,10 @@ int main(void) {
   CHECK(truncate(path, 3) == 0 && stat(path, &metadata) == 0 &&
         metadata.st_size == 3);
   CHECK(fchmodat(AT_FDCWD, path, 0644, 0) == -1 && errno == ENOTSUP);
-  CHECK(link(path, "/posix-test/attributes-hardlink") == -1 && errno == ENOTSUP);
+  CHECK(link(path, "/posix-test/attributes-hardlink") == 0);
+  CHECK(stat(path, &metadata) == 0 && metadata.st_nlink == 2);
+  CHECK(unlink("/posix-test/attributes-hardlink") == 0);
+  CHECK(stat(path, &metadata) == 0 && metadata.st_nlink == 1);
   CHECK(unlink(path) == 0);
   CHECK(statvfs("/posix-test", &after) == 0 && after.f_ffree == before.f_ffree &&
         after.f_bfree == during.f_bfree +

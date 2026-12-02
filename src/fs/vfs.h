@@ -41,6 +41,8 @@
 #define VFS_MAX_NAME    255
 #define VFS_MAX_PATH    4096
 #define VFS_MAX_MOUNTS  16
+/* Plus grand offset/taille de fichier manipule par le VFS (off_t signe). */
+#define VFS_MAX_FILE_SIZE 0x7FFFFFFFFFFFFFFFull
 
 /* ===========================================
  * Structures forward declarations
@@ -53,8 +55,8 @@ struct vfs_mount;
 /* ===========================================
  * Types de callbacks pour les opérations FS
  * =========================================== */
-typedef int (*read_fn)(struct vfs_node*, uint32_t offset, uint32_t size, uint8_t* buffer);
-typedef int (*write_fn)(struct vfs_node*, uint32_t offset, uint32_t size, const uint8_t* buffer);
+typedef int (*read_fn)(struct vfs_node*, uint64_t offset, uint32_t size, uint8_t* buffer);
+typedef int (*write_fn)(struct vfs_node*, uint64_t offset, uint32_t size, const uint8_t* buffer);
 typedef int (*open_fn)(struct vfs_node*, uint32_t flags);
 typedef int (*close_fn)(struct vfs_node*);
 typedef struct vfs_dirent* (*readdir_fn)(struct vfs_node*, uint32_t index);
@@ -69,12 +71,16 @@ typedef int (*lookup_checked_fn)(struct vfs_node*, const char*, struct vfs_node*
 typedef void (*dispose_fn)(struct vfs_node*);
 typedef int (*sync_fn)(struct vfs_node*);
 typedef int (*truncate_fn)(struct vfs_node*);
-typedef int (*resize_fn)(struct vfs_node*, uint32_t);
+typedef int (*resize_fn)(struct vfs_node*, uint64_t);
 typedef int (*statvfs_fn)(struct vfs_node*, struct statvfs*);
 typedef int (*set_times_fn)(struct vfs_node*, uint32_t, uint32_t, uint32_t);
 typedef int (*readlink_fn)(struct vfs_node*, char*, uint32_t);
 typedef int (*symlink_fn)(struct vfs_node*, const char*, const char*);
 typedef int (*rename_fn)(struct vfs_node*, const char*, struct vfs_node*, const char*);
+typedef int (*link_fn)(struct vfs_node*, const char*, struct vfs_node*);
+typedef int (*allocate_fn)(struct vfs_node*, int mode, uint64_t offset, uint64_t length);
+typedef int (*xattr_fn)(struct vfs_node*, int op, const char* name, void* buffer,
+                        uint32_t size, int flags);
 
 /* ===========================================
  * Structure d'un noeud VFS (inode abstrait)
@@ -86,7 +92,7 @@ typedef struct vfs_node {
     uint32_t permissions;            /* Permissions (rwx) */
     uint32_t uid;                    /* User ID */
     uint32_t gid;                    /* Group ID */
-    uint32_t size;                   /* Taille en octets */
+    uint64_t size;                   /* Taille en octets */
     uint32_t atime;                  /* Access time */
     uint32_t mtime;                  /* Modification time */
     uint32_t ctime;                  /* Creation time */
@@ -113,6 +119,9 @@ typedef struct vfs_node {
     readlink_fn readlink;
     symlink_fn symlink;
     rename_fn rename;
+    link_fn link;
+    xattr_fn xattr;
+    allocate_fn allocate;
     
     /* Données privées du FS */
     void* fs_data;
@@ -213,12 +222,12 @@ int vfs_close(vfs_node_t* node);
 /**
  * Lit des données depuis un fichier.
  */
-int vfs_read(vfs_node_t* node, uint32_t offset, uint32_t size, uint8_t* buffer);
+int vfs_read(vfs_node_t* node, uint64_t offset, uint32_t size, uint8_t* buffer);
 
 /**
  * Écrit des données dans un fichier.
  */
-int vfs_write(vfs_node_t* node, uint32_t offset, uint32_t size, const uint8_t* buffer);
+int vfs_write(vfs_node_t* node, uint64_t offset, uint32_t size, const uint8_t* buffer);
 
 /* ===========================================
  * API VFS - Opérations sur répertoires
@@ -242,6 +251,9 @@ int vfs_create_at(vfs_node_t*, const char*, uint32_t, uint32_t);
 int vfs_readlink_at(vfs_node_t*, const char*, char*, uint32_t);
 int vfs_symlink_at(vfs_node_t*, const char*, const char*);
 int vfs_rename_at(vfs_node_t*, const char*, const char*);
+int vfs_link_at(vfs_node_t*, const char*, const char*);
+int vfs_xattr_at(vfs_node_t*, const char*, int nofollow, int op, const char* name,
+                 void* buffer, uint32_t size, int flags);
 
 /**
  * Cherche un fichier dans un répertoire.

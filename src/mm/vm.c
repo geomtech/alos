@@ -73,8 +73,8 @@ int vm_map_image_file(process_t *process, const char *path, uint64_t address,
   if (!process || !process->pml4 || !path || !memory_size ||
       address < USER_IMAGE_BASE || address >= USER_MMAP_BASE ||
       memory_size > USER_MMAP_BASE - address || file_size > memory_size ||
-      file_offset > UINT32_MAX ||
-      file_size > (uint64_t)UINT32_MAX + 1 - file_offset)
+      file_offset > VFS_MAX_FILE_SIZE ||
+      file_size > VFS_MAX_FILE_SIZE - file_offset)
     return -EINVAL;
 
   uint64_t start = PAGE_ALIGN_DOWN(address);
@@ -85,8 +85,8 @@ int vm_map_image_file(process_t *process, const char *path, uint64_t address,
     return -EINVAL;
   uint64_t backing_offset = file_offset - address_delta;
   uint64_t end = PAGE_ALIGN_UP(address + memory_size);
-  if (backing_offset > UINT32_MAX || file_offset > UINT32_MAX ||
-      file_size > (uint64_t)UINT32_MAX + 1 - file_offset)
+  if (backing_offset > VFS_MAX_FILE_SIZE || file_offset > VFS_MAX_FILE_SIZE ||
+      file_size > VFS_MAX_FILE_SIZE - file_offset)
     return -EINVAL;
 
   vfs_node_t *node = vfs_open(path, VFS_O_RDONLY);
@@ -577,8 +577,8 @@ int64_t vm_mmap(process_t *process, uint64_t address, uint64_t length,
     } else if ((file->flags & O_ACCMODE) == O_WRONLY) {
       error = -EACCES;
       file_description_release(file);
-    } else if ((uint64_t)offset > UINT32_MAX ||
-               size > (uint64_t)UINT32_MAX + 1 - (uint64_t)offset) {
+    } else if ((uint64_t)offset > VFS_MAX_FILE_SIZE ||
+               size > VFS_MAX_FILE_SIZE - (uint64_t)offset) {
       error = -EINVAL;
       file_description_release(file);
     } else if (kind == MAP_SHARED) {
@@ -1038,7 +1038,7 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
       backing_bytes = file_backing_end - backing_offset;
     if (backing_bytes > read_size) backing_bytes = read_size;
     if (backing_bytes) {
-      int read = vfs_read(file->vfs_node, (uint32_t)backing_offset,
+      int read = vfs_read(file->vfs_node, backing_offset,
                           (uint32_t)backing_bytes, buffer);
       if (read != (int)backing_bytes && read_size > PAGE_SIZE) {
         /* Une erreur dans le préchargement laisse une chance à la page demandée. */
@@ -1049,7 +1049,7 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
                             ? file_backing_end - backing_offset : 0;
         if (backing_bytes > PAGE_SIZE) backing_bytes = PAGE_SIZE;
         read = backing_bytes
-                   ? vfs_read(file->vfs_node, (uint32_t)backing_offset,
+                   ? vfs_read(file->vfs_node, backing_offset,
                               (uint32_t)backing_bytes, buffer)
                    : 0;
       }
@@ -1137,7 +1137,7 @@ vm_fault_result_t vm_handle_fault(process_t *process, uint64_t address,
          * fichier : la page du cache MAP_SHARED si elle est residente. */
         if (!page_cache_copy_resident(node, backing_offset / PAGE_SIZE,
                                       allocation, (uint32_t)bytes) &&
-            vfs_read(node, (uint32_t)backing_offset, (uint32_t)bytes,
+            vfs_read(node, backing_offset, (uint32_t)bytes,
                      allocation) != (int)bytes) goto failure;
       }
       result = VM_FAULT_UNHANDLED;

@@ -22,6 +22,27 @@ int block_cache_read(ext2_fs_t *fs, uint32_t block_num, void *buffer);
 int block_cache_write(ext2_fs_t *fs, uint32_t block_num, const void *buffer);
 
 /**
+ * Écrit une métadonnée journalisée : le bloc est marqué sale et épinglé
+ * jusqu'au commit (jamais évincé ni écrit à sa place avant).
+ * @return 0, -ENOMEM si aucun slot n'est disponible, -EINVAL.
+ */
+int block_cache_write_pinned(ext2_fs_t *fs, uint32_t block_num,
+                             const void *buffer);
+
+/**
+ * Écrit immédiatement le bloc sur le disque (journal) en gardant le cache
+ * cohérent.
+ */
+int block_cache_write_through(ext2_fs_t *fs, uint32_t block_num,
+                              const void *buffer);
+
+/** Désépingle toutes les métadonnées de fs (après commit du journal). */
+void block_cache_unpin_all(ext2_fs_t *fs);
+
+/** Nombre de blocs épinglés pour fs. */
+uint32_t block_cache_pinned_count(ext2_fs_t *fs);
+
+/**
  * Lit une plage contiguë de blocs en préservant la cohérence avec les blocs
  * sales en cache et en regroupant les défauts froids en lectures ATA contiguës.
  * @return 0 si succès, -EINVAL ou -EIO en cas d'erreur.
@@ -30,7 +51,7 @@ int block_cache_read_contiguous(ext2_fs_t *fs, uint32_t start_block,
                                 uint32_t count, void *buffer);
 
 /**
- * Écrit sur le disque tous les blocs sales appartenant à fs.
+ * Écrit sur le disque tous les blocs sales non épinglés appartenant à fs.
  * @return 0 si succès, -EIO si au moins une écriture ATA échoue.
  */
 int block_cache_flush_all(ext2_fs_t *fs);

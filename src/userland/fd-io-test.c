@@ -163,8 +163,13 @@ int main(int argc, char **argv) {
   errno = 0;
   CHECK(lseek(fd, -1, SEEK_SET) == -1 && errno == EINVAL);
   errno = 0;
-  CHECK(lseek(fd, (off_t)UINT32_MAX + 1, SEEK_SET) == -1 &&
-        errno == EOVERFLOW);
+  /* Offsets 64 bits : au-dela de 4 Gio, seule la borne off_t deborde. */
+  CHECK(lseek(fd, (off_t)UINT32_MAX + 1, SEEK_SET) == (off_t)UINT32_MAX + 1);
+  errno = 0;
+  CHECK(lseek(fd, INT64_MAX, SEEK_SET) == INT64_MAX);
+  errno = 0;
+  CHECK(lseek(fd, 1, SEEK_CUR) == -1 && errno == EOVERFLOW);
+  CHECK(lseek(fd, 0, SEEK_SET) == 0);
   errno = 0;
   CHECK(read(fd, (void *)(uintptr_t)-1, 1) == -1 && errno == EFAULT);
   errno = 0;

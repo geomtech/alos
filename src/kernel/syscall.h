@@ -102,6 +102,7 @@
  * 2 CPU d'entree du thread courant, 3 fixer l'affinite du thread courant,
  * 4 lire l'affinite, 5 ticks occupes du CPU arg, 6 delegations du CPU arg */
 #define SYS_SCHED_CPU 340
+#define SYS_FALLOCATE 341
 #define SYS_GETCWD 183 /* Obtenir le répertoire courant */
 #define SYS_CREATE 85  /* Créer un fichier */
 

@@ -90,8 +90,8 @@ NET_CORE_SRC = src/net/core/net.c src/net/core/netdev.c
 NET_CORE_OBJ = src/net/core/net.o src/net/core/netdev.o
 
 # Filesystem (VFS + drivers)
-FS_SRC = src/fs/vfs.c src/fs/ext2.c src/fs/block_cache.c src/fs/file.c src/fs/page_cache.c src/fs/file_lock.c
-FS_OBJ = src/fs/vfs.o src/fs/ext2.o src/fs/block_cache.o src/fs/file.o src/fs/page_cache.o src/fs/file_lock.o
+FS_SRC = src/fs/vfs.c src/fs/ext2.c src/fs/ext4_crc.c src/fs/ext4_meta.c src/fs/ext4_extents.c src/fs/ext4_dir.c src/fs/ext4_journal.c src/fs/ext4_xattr.c src/fs/ext4_htree.c src/fs/block_cache.c src/fs/file.c src/fs/page_cache.c src/fs/file_lock.c
+FS_OBJ = src/fs/vfs.o src/fs/ext2.o src/fs/ext4_crc.o src/fs/ext4_meta.o src/fs/ext4_extents.o src/fs/ext4_dir.o src/fs/ext4_journal.o src/fs/ext4_xattr.o src/fs/ext4_htree.o src/fs/block_cache.o src/fs/file.o src/fs/page_cache.o src/fs/file_lock.o
 
 
 # Shell
@@ -391,6 +391,7 @@ fs_root: disk_structure userland
 	@cp -v src/userland/cow-test fs_root/bin/
 	@cp -v src/userland/process-control-test fs_root/bin/
 	@cp -v src/userland/path-ops-test fs_root/bin/
+	@cp -v src/userland/ext4-test fs_root/bin/
 	@cp -v src/userland/stack-protector-test src/userland/stack-protector-driver fs_root/bin/
 	@cp -v src/userland/base-math-test fs_root/bin/
 	@cp -v src/userland/unix-socket-test fs_root/bin/
@@ -434,12 +435,12 @@ disk.img: fs_root
 	@rm -f disk.img
 	@# 512 MiB : Chromium et ses ressources occupent environ 240 MiB stripped.
 	@dd if=/dev/zero of=disk.img bs=1M count=512 status=none
-	@# Formater en ext2 et copier le contenu de fs_root
-	@# -F forces to run on a file
-	@# -d copies content from directory
-	@mkfs.ext2 -F -d fs_root disk.img
+	@# Formater en ext4 (journal, extents, 64bit, flex_bg, metadata_csum)
+	@# et copier le contenu de fs_root. -F force l'usage d'un fichier,
+	@# -d copie le repertoire, -L nomme le volume.
+	@mkfs.ext4 -q -F -L alos-root -d fs_root disk.img
 	@chmod 644 disk.img
-	@echo "=== Disk image created: disk.img (EXT2) ==="
+	@echo "=== Disk image created: disk.img (EXT4) ==="
 
 verify-gui-image: disk.img verify-gui-staging
 	@tmp_gui=$$(mktemp); \

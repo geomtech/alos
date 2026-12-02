@@ -22,7 +22,10 @@ Implemented surfaces include:
 - Sparse demand-paged mmap regions, memory protections and shared memory.
 - User threads, static ELF TLS, SIMD context preservation, private futexes
   and a basic pthread implementation.
-- VFS/Ext2 read/write, ATA bus-master DMA with PIO fallback and PCI/MMIO abstractions.
+- VFS with symlink resolution and an Ext4 driver (extents, 64bit, flex_bg,
+  metadata_csum, htree directories, extended attributes, ordered-mode JBD2
+  journal; also mounts ext2/ext3), ATA
+  bus-master DMA with PIO fallback and PCI/MMIO abstractions.
 - Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP/DNS, HTTP tools and network drivers.
 - Userland shell, display server, compositor and independent GUI applications.
 
@@ -42,7 +45,7 @@ with a single-process renderer and software graphics. See
 | `src/kernel/ipc.c`, `shared_memory.c`, `display.c` | Local IPC, SHM and display ownership |
 | `src/kernel/mmio/` | MMIO and PCI MMIO helpers |
 | `src/mm/` | PMM, VMM, kernel heap and per-process VM regions (`vm.c`) |
-| `src/fs/` | VFS, Ext2 and open-file descriptions (`file.c`) |
+| `src/fs/` | VFS, Ext2/3/4 driver (`ext2.c`, `ext4_*.c`, see `docs/ext4.md`), block/page caches and open-file descriptions (`file.c`) |
 | `src/drivers/` | PCI, ATA, network drivers and VirtIO transports |
 | `src/net/core/`, `l2/`, `l3/`, `l4/` | Network infrastructure and protocol layers |
 | `src/shell/` | Kernel shell and built-in commands |
@@ -113,7 +116,7 @@ a backup. Prefer the isolated regression runner below when preserving it.
 | `make userland` | Build libc, applications and native tests |
 | `make iso` | Build bootable ISO, disk image and GUI image checks |
 | `make fs_root` | Recreate filesystem staging from template and userland |
-| `make disk.img` | Recreate the 512 MiB Ext2 disk image |
+| `make disk.img` | Recreate the 512 MiB Ext4 disk image (`mkfs.ext4`) |
 | `make verify-gui-staging` | Check the official desktop in staging |
 | `make verify-gui-image` | Check the official desktop inside the disk image |
 | `make run` / `make run-vbox` | Build ISO and start/configure VirtualBox |
@@ -152,7 +155,7 @@ and hosted language mode with `-fno-builtin`; do not import a host CRT/libc.
 - `vmm.c` handles page tables; `vm.c` tracks per-process regions and faults.
   Do not describe all user memory as identity-mapped or unprotected.
 - mmap supports sparse anonymous private reservations, private file mappings,
-  SHM/shared anonymous mappings and `MAP_SHARED` regular Ext2 files. The mmap
+  SHM/shared anonymous mappings and `MAP_SHARED` regular Ext4 files. The mmap
   arena is `[4 GiB, 64 TiB)`.
 - Static ELF `PT_LOAD` segments at least 16 MiB are private demand-paged
   mappings. Faults read and map up to eight contiguous 4 KiB pages, or up to
@@ -206,7 +209,7 @@ and hosted language mode with `-fno-builtin`; do not import a host CRT/libc.
   anonymous private page faults); blocking, I/O, TLB-shootdown, and complex
   syscalls/exceptions are handed off to the BSP. Kernel cmdline `nosmp` keeps
   APs parked. PMM, kheap, futex, per-process VM areas, page-table allocation
-  (lock-free CAS), and Ext2's 16 MiB LRU write-back block cache
+  (lock-free CAS), and the Ext4 driver's 16 MiB LRU write-back block cache
   (`src/fs/block_cache.c`, flushed before `ata_flush`) are SMP-safe.
 - Preserve interrupt frame layout, TSS stacks and `iretq` restoration.
   Keep the idle thread out of ordinary run queues and priority boosting.
@@ -333,7 +336,7 @@ The regression runner builds kernel/userland together, refreshes staging and
 creates a **separate test disk**, preserving the user's `disk.img`. It rebuilds
 `fs_root` in place; use an isolated copy when staging must be preserved. It uses
 both `alos-runtime` for compilation and `alos-build` for image creation.
-The latter must provide `sh`, `truncate`, `mkfs.ext2` and `debugfs`; the root
+The latter must provide `sh`, `truncate`, `mkfs.ext4`, `debugfs` and `e2fsck`; the root
 Dockerfile does not explicitly install e2fsprogs. If this image is missing,
 the runtime image can also be tagged for the image-creation step:
 
@@ -387,18 +390,20 @@ stat/lstat/fstat exist. fopen/fdopen support r/w/a, update and binary modes;
 fseek/ftell account for byte pushback, but pending wide pushback makes
 ftell/SEEK_CUR unsupported. pread/pwrite preserve the shared cursor and
 ftruncate/ftruncate64 extend sparsely or reclaim blocks on shrink.
-VFS offsets remain 32-bit bounded. POSIX advisory record locks
+VFS offsets and node sizes are 64-bit (files above 4 GiB, sparse). POSIX advisory record locks
 (F_GETLK/F_SETLK/F_SETLKW) are per-process, keyed by mount+inode, released
 on any close of that inode and on exit, not inherited by fork; F_SETLKW
 blocks with EINTR on termination and EDEADLK on wait cycles. flock is
 bound to the open file description and independent of fcntl locks.
 Regular files only; no OFD locks, lockf or mandatory locking; tables are
 bounded (ENOLCK). See docs/chromium-port.md and lock-test.
-O_CREAT/O_EXCL/O_TRUNC/O_SYNC and fsync are implemented with Ext2 writes
+O_CREAT/O_EXCL/O_TRUNC/O_SYNC and fsync are implemented with Ext4 writes
 and ATA cache flush. Anonymous pipes block and report EPIPE without SIGPIPE.
 Temporary files/directories use exclusive PID/counter names, not random
-names. access supports F_OK only; path-at APIs, full permission enforcement
-and symlink following are unsupported. Process environment inheritance/
+names. access supports F_OK only; full permission enforcement is unsupported.
+Symlinks are followed (40-link limit, ELOOP) and realpath resolves them;
+rename replaces targets and moves directories (process cwd paths follow);
+link/linkat create hard links. See docs/ext4.md for the on-disk driver. Process environment inheritance/
 mutation and uname have native coverage; _exit remains thread-only, so
 process-group termination tests explicitly use SYS_EXIT_GROUP.
 Earlier passes without localization remain a separate baseline.
@@ -423,10 +428,11 @@ musl routines require their MIT notices (`ports/chromium/MUSL-LICENSE` and
 
 - `README.md`: general overview and user workflows.
 - `docs/chromium-port.md`: detailed native runtime and port status.
+- `docs/ext4.md`: Ext4 driver, journal, features and limits.
 - `docs/GUI.md`, `docs/GUI-API.md`: desktop architecture and client API.
 - `docs/MMIO-ARCHITECTURE.md`, `docs/DRIVERS.md`: hardware abstractions.
 - `MULTIPROCESSING-OSDEV.org`, `OPTIMIZATIONS.md`: development notes.
-- OSDev Wiki, Intel x86-64 manuals, Limine protocol and Ext2 specification:
+- OSDev Wiki, Intel x86-64 manuals, Limine protocol and Ext4/JBD2 disk layout:
   background references; verify behavior against the implementation.
 
 Last updated: 2026-11-25.
